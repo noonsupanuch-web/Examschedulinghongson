@@ -908,6 +908,7 @@
             userFilterDept: 'all',
             confirmCallback: null,
             modalSubjectId: null,
+            draggedSubjectId: null,
             editingUserId: null,
             editingGradeConfigId: null,
             gradeConfigDraft: null,
@@ -2414,8 +2415,8 @@
                                 </select>
                                 <div class="relative">
                                     <i class="fas fa-search absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 text-xs"></i>
-                                    <input type="text" list="teacher-search-autofill-list" value="${escapeHtml(state.teacherListSearch)}"
-                                        oninput="state.teacherListSearch = this.value; render();"
+                                    <input type="text" id="teacher-list-search-input" list="teacher-search-autofill-list" value="${escapeHtml(state.teacherListSearch)}"
+                                        oninput="handleTeacherListSearch(this.value)"
                                         placeholder="ค้นหารหัส / วิชา / ครู / กลุ่มสาระ..."
                                         class="w-full sm:w-56 pl-8 pr-3 py-2 border border-gray-300 rounded-xl text-xs sm:text-sm outline-none">
                                     <datalist id="teacher-search-autofill-list">${searchDatalistHtml}</datalist>
@@ -3406,7 +3407,7 @@
                     <!-- Workspace: Unscheduled Pool + Day Columns -->
                     <div class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
                         <!-- Unscheduled Pool -->
-                        <div class="lg:col-span-3 bg-white rounded-2xl border border-gray-200 shadow-sm p-4 space-y-3"
+                        <div class="dropzone lg:col-span-3 bg-white rounded-2xl border border-gray-200 shadow-sm p-4 space-y-3"
                             ondragover="handleDragOver(event)" ondragleave="handleDragLeave(event)" ondrop="handleDropOnUnscheduled(event)">
                             <div class="flex items-center justify-between">
                                 <h3 class="font-bold text-sm text-gray-800">
@@ -3582,6 +3583,64 @@
             render();
         }
 
+        // Drag and Drop Handlers for Schedule Builder
+        function handleDragStart(e, subjectId) {
+            state.draggedSubjectId = subjectId;
+            if (e && e.dataTransfer) {
+                e.dataTransfer.setData('text/plain', subjectId);
+                e.dataTransfer.effectAllowed = 'move';
+            }
+        }
+
+        function handleDragOver(e) {
+            e.preventDefault();
+            if (e && e.dataTransfer) {
+                e.dataTransfer.dropEffect = 'move';
+            }
+            if (e && e.currentTarget) {
+                e.currentTarget.classList.add('dragover');
+            }
+        }
+
+        function handleDragLeave(e) {
+            if (e && e.currentTarget && !e.currentTarget.contains(e.relatedTarget)) {
+                e.currentTarget.classList.remove('dragover');
+            }
+        }
+
+        function handleDropOnSlot(e, dayIndex, slotId) {
+            e.preventDefault();
+            if (e && e.currentTarget) {
+                e.currentTarget.classList.remove('dragover');
+            }
+            const subjectId = (e && e.dataTransfer && e.dataTransfer.getData('text/plain')) || state.draggedSubjectId;
+            state.draggedSubjectId = null;
+            if (!subjectId) return;
+
+            const sub = state.subjects.find(s => s.id === subjectId);
+            if (!sub || (sub.dayIndex === dayIndex && sub.slotId === slotId)) return;
+            assignSubjectToSlot(subjectId, dayIndex, slotId);
+        }
+
+        function handleDropOnUnscheduled(e) {
+            e.preventDefault();
+            if (e && e.currentTarget) {
+                e.currentTarget.classList.remove('dragover');
+            }
+            const subjectId = (e && e.dataTransfer && e.dataTransfer.getData('text/plain')) || state.draggedSubjectId;
+            state.draggedSubjectId = null;
+            if (!subjectId) return;
+
+            const sub = state.subjects.find(s => s.id === subjectId);
+            if (!sub || (sub.dayIndex === null && sub.slotId === null)) return;
+
+            sub.dayIndex = null;
+            sub.slotId = null;
+            saveState('saveSubjects', { subjects: state.subjects });
+            showToast(`นำวิชา ${sub.code} กลับไปที่ช่องรอจัดตารางแล้ว`, 'info');
+            render();
+        }
+
         // Touch / Click Slot Modal Handlers
         function openSlotModal(subjectId) {
             const sub = state.subjects.find(s => s.id === subjectId);
@@ -3716,87 +3775,77 @@
             render();
         }
 
-        // ==========================================
-        // 7. VIEW 3: SCHEDULE PREVIEW & EXPORT
-        // ==========================================
-        function getScheduleHeaderHtml(subtitle) {
-            const logoHtml = state.settings.logoDataUrl
-                ? `<img src="${state.settings.logoDataUrl}" alt="ตราโรงเรียน" class="w-16 h-16 object-contain mx-auto mb-2">`
-                : '';
-            return `
-                <div class="text-center mb-4">
-                    ${logoHtml}
-                    <div class="text-xs sm:text-sm font-semibold">${escapeHtml(state.settings.schoolName)}</div>
-                    <div class="text-lg sm:text-xl doc-bold leading-tight mt-0.5">${escapeHtml(getExamMainTitle())}</div>
-                    <div class="text-sm sm:text-base doc-bold leading-snug mt-1">${escapeHtml(getTermSubtitle())}</div>
-                    <div class="text-sm sm:text-base doc-bold theme-text mt-1">${escapeHtml(subtitle)}</div>
-                </div>
-            `;
+        function handleTeacherListSearch(val) {
+            state.teacherListSearch = val;
+            render();
+            const inputEl = document.getElementById('teacher-list-search-input');
+            if (inputEl) {
+                inputEl.focus();
+                const len = inputEl.value.length;
+                try { inputEl.setSelectionRange(len, len); } catch (e) {}
+            }
         }
 
-        function renderExportTypographyBar() {
-            const fontOptions = EXPORT_FONTS.map(f =>
-                `<option value="${escapeHtml(f.value)}" ${state.settings.exportFont === f.value ? 'selected' : ''}>${escapeHtml(f.label)}</option>`
-            ).join('');
+        // ==========================================
+        // 6.5 DRAG & DROP HANDLERS FOR SCHEDULE BUILDER
+        // ==========================================
+        let draggedSubjectId = null;
 
-            const sizeOptions = ['11px', '12px', '13px', '14px', '15px', '16px', '18px', '20px'].map(sz =>
-                `<option value="${sz}" ${state.settings.exportFontSize === sz ? 'selected' : ''}>${sz}</option>`
-            ).join('');
-
-            const weightOptions = [
-                { val: '400', label: 'ปกติ (Regular)' },
-                { val: '500', label: 'ปานกลาง (Medium)' },
-                { val: '600', label: 'กึ่งหนา (Semi-Bold)' },
-                { val: '700', label: 'หนา (Bold)' }
-            ].map(w => `<option value="${w.val}" ${state.settings.exportFontWeight === w.val ? 'selected' : ''}>${w.label}</option>`).join('');
-
-            const colorSwatches = ['#111827', '#000000', '#1e3a8a', '#065f46', '#881337'].map(c => `
-                <button type="button" onclick="updateExportStyle('exportTextColor', '${c}')"
-                    class="w-6 h-6 rounded-full border ${state.settings.exportTextColor === c ? 'ring-2 ring-offset-1 ring-blue-500 border-white' : 'border-gray-300'}"
-                    style="background-color: ${c};" title="เลือกสี ${c}"></button>
-            `).join('');
-
-            return `
-                <div class="mt-4 pt-4 border-t border-gray-100">
-                    <div class="text-xs font-bold text-gray-700 mb-2.5 flex items-center gap-1.5">
-                        <i class="fas fa-font theme-text"></i> ปรับแต่งรูปแบบตัวอักษรสำหรับส่งออก (Word .doc / PNG / PDF)
-                    </div>
-                    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 bg-slate-50 p-3 rounded-xl border border-slate-200/80">
-                        <div>
-                            <label class="block text-[11px] font-bold text-gray-600 mb-1">แบบอักษร (Font)</label>
-                            <select onchange="updateExportStyle('exportFont', this.value)" class="w-full border border-gray-300 rounded-lg p-2 text-xs bg-white outline-none">
-                                ${fontOptions}
-                            </select>
-                        </div>
-                        <div>
-                            <label class="block text-[11px] font-bold text-gray-600 mb-1">ขนาดตัวหนังสือ</label>
-                            <select onchange="updateExportStyle('exportFontSize', this.value)" class="w-full border border-gray-300 rounded-lg p-2 text-xs bg-white outline-none">
-                                ${sizeOptions}
-                            </select>
-                        </div>
-                        <div>
-                            <label class="block text-[11px] font-bold text-gray-600 mb-1">ความหนาตัวหนังสือ</label>
-                            <select onchange="updateExportStyle('exportFontWeight', this.value)" class="w-full border border-gray-300 rounded-lg p-2 text-xs bg-white outline-none">
-                                ${weightOptions}
-                            </select>
-                        </div>
-                        <div>
-                            <label class="block text-[11px] font-bold text-gray-600 mb-1">สีตัวหนังสือ</label>
-                            <div class="flex items-center gap-1.5 h-[34px]">
-                                ${colorSwatches}
-                                <input type="color" value="${state.settings.exportTextColor}" onchange="updateExportStyle('exportTextColor', this.value)"
-                                    class="w-7 h-7 border border-gray-300 rounded cursor-pointer bg-white p-0.5 ml-1" title="เลือกสีเอง">
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            `;
+        function handleDragStart(event, subjectId) {
+            draggedSubjectId = subjectId;
+            if (event.dataTransfer) {
+                event.dataTransfer.effectAllowed = 'move';
+                event.dataTransfer.setData('text/plain', subjectId);
+            }
         }
 
-        function updateExportStyle(key, value) {
-            state.settings[key] = value;
-            applyTheme();
-            saveState('saveSettings', { settings: state.settings, isSchedulePublished: state.isSchedulePublished });
+        function handleDragOver(event) {
+            event.preventDefault();
+            if (event.dataTransfer) {
+                event.dataTransfer.dropEffect = 'move';
+            }
+            const zone = event.currentTarget;
+            if (zone && zone.classList) {
+                zone.classList.add('dragover');
+            }
+        }
+
+        function handleDragLeave(event) {
+            const zone = event.currentTarget;
+            if (zone && zone.classList && !zone.contains(event.relatedTarget)) {
+                zone.classList.remove('dragover');
+            }
+        }
+
+        function handleDropOnSlot(event, dayIndex, slotId) {
+            event.preventDefault();
+            const zone = event.currentTarget;
+            if (zone && zone.classList) {
+                zone.classList.remove('dragover');
+            }
+            const subjectId = (event.dataTransfer && event.dataTransfer.getData('text/plain')) || draggedSubjectId;
+            draggedSubjectId = null;
+            if (!subjectId) return;
+            assignSubjectToSlot(subjectId, dayIndex, slotId);
+        }
+
+        function handleDropOnUnscheduled(event) {
+            event.preventDefault();
+            const zone = event.currentTarget;
+            if (zone && zone.classList) {
+                zone.classList.remove('dragover');
+            }
+            const subjectId = (event.dataTransfer && event.dataTransfer.getData('text/plain')) || draggedSubjectId;
+            draggedSubjectId = null;
+            if (!subjectId) return;
+
+            const sub = state.subjects.find(s => s.id === subjectId);
+            if (!sub || (sub.dayIndex === null && sub.slotId === null)) return;
+
+            sub.dayIndex = null;
+            sub.slotId = null;
+            saveState('saveSubjects', { subjects: state.subjects });
+            showToast(`นำวิชา ${sub.code} กลับไปยังช่องรอจัดตารางแล้ว`, 'info');
             render();
         }
 
@@ -6820,7 +6869,7 @@
             const timeSlots = (grade.useCustomSlots && grade.customSlots.length > 0)
                 ? grade.customSlots
                 : settings.defaultTimeSlots;
-            const gradeSubjects = (snapshot.subjects || []).filter(s => s.gradeId === grade.id && s.dayIndex !== null && s.slotId !== null);
+            const gradeSubjects = (snapshot.subjects || []).filter(s => s.gradeId === grade.id && !isSubjectOutsideSchedule(s) && s.dayIndex !== null && s.slotId !== null);
 
             const logoHtml = settings.logoDataUrl
                 ? `<div class="text-center"><img src="${settings.logoDataUrl}" alt="ตราโรงเรียน" style="width:64px;height:64px;object-fit:contain;"></div>`
