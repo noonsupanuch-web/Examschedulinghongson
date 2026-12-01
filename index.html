@@ -1217,33 +1217,47 @@
         async function syncSaveToCloud(action, payload) {
             if (!isCloudEnabled()) return;
             setCloudStatus('syncing', 'กำลังบันทึก...');
-            try {
-                let reqPayload = payload;
-                if (action === 'saveAll' && !reqPayload) {
-                    reqPayload = {
-                        data: {
-                            isSchedulePublished: state.isSchedulePublished,
-                            settings: state.settings,
-                            users: state.users,
-                            subjects: state.subjects
-                        }
-                    };
-                }
-                const res = await cloudRequest(action, reqPayload);
-                if (res && res.status === 'ok') {
-                    if (action === 'addSubject' && res.data && Array.isArray(res.data.subjects)) {
-                        state.subjects = res.data.subjects;
-                        saveState(null);
-                        render();
+            const maxAttempts = 4;
+
+            for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+                try {
+                    let reqPayload = payload;
+                    if (action === 'saveAll' && !reqPayload) {
+                        reqPayload = {
+                            data: {
+                                isSchedulePublished: state.isSchedulePublished,
+                                settings: state.settings,
+                                users: state.users,
+                                subjects: state.subjects
+                            }
+                        };
                     }
-                    setCloudStatus('synced', 'บันทึกบน Sheets แล้ว');
-                } else {
+                    const res = await cloudRequest(action, reqPayload);
+                    if (res && res.status === 'ok') {
+                        if (action === 'addSubject' && res.data && Array.isArray(res.data.subjects)) {
+                            state.subjects = res.data.subjects;
+                            saveState(null);
+                            render();
+                        }
+                        setCloudStatus('synced', 'บันทึกบน Sheets แล้ว');
+                        return;
+                    }
+                    if (res && (res.status === 'busy' || res.retryable) && attempt < maxAttempts) {
+                        setCloudStatus('syncing', `รอคิวบันทึก (${attempt}/${maxAttempts})...`);
+                        await new Promise(resolve => setTimeout(resolve, 600 * attempt + Math.floor(Math.random() * 400)));
+                        continue;
+                    }
                     throw new Error(res?.message || 'บันทึกไม่สำเร็จ');
+                } catch (err) {
+                    if (attempt < maxAttempts) {
+                        await new Promise(resolve => setTimeout(resolve, 500 * attempt));
+                        continue;
+                    }
+                    console.warn('Cloud Save Error:', err);
+                    setCloudStatus('error', 'บันทึกคลาวด์ไม่สำเร็จ');
+                    showToast('บันทึกในเครื่องแล้ว แต่ซิงค์ขึ้น Google Sheets ไม่สำเร็จ กรุณาตรวจสอบอินเทอร์เน็ตหรือสิทธิ์ Web App', 'warning');
+                    return;
                 }
-            } catch (err) {
-                console.warn('Cloud Save Error:', err);
-                setCloudStatus('error', 'บันทึกคลาวด์ไม่สำเร็จ');
-                showToast('บันทึกในเครื่องแล้ว แต่ซิงค์ขึ้น Google Sheets ไม่สำเร็จ กรุณาตรวจสอบอินเทอร์เน็ตหรือสิทธิ์ Web App', 'warning');
             }
         }
 
@@ -3477,40 +3491,94 @@
             );
         }
 
-        // Drag & Drop Handlers
-        function handleDragStart(e, subjectId) {
-            e.dataTransfer.setData('text/plain', subjectId);
-            e.dataTransfer.effectAllowed = 'move';
+        function scheduleUnplacedSubjectsForGrade(gradeId) {
+            const days = getDaysForGrade(gradeId);
+            const validSlots = getSlotsForGrade(gradeId).filter(s => s.period !== 'lunch');
+            if (days.length === 0 || validSlots.length === 0) return 0;
+
+            const unscheduled = state.subjects
+                .filter(s => s.gradeId === gradeId && !isSubjectOutsideSchedule(s) && (s.dayIndex === null || s.slotId === null))
+                .sort((a, b) => (Number(b.duration) || 60) - (Number(a.duration) || 60));
+
+            if (unscheduled.length === 0) return 0;
+
+            let placedCount = 0;
+
+            unscheduled.forEach(sub => {
+                const subTeacherSet = new Set((sub.teachers || []).map(t => normalizePersonName(t.name)).filter(Boolean));
+                let bestChoice = null;
+                let bestScore = Infinity;
+
+                for (let dIdx = 0; dIdx < days.length; dIdx++) {
+                    const dayCount = state.subjects.filter(
+                        s => s.gradeId === gradeId && !isSubjectOutsideSchedule(s) && s.dayIndex === dIdx && s.slotId !== null
+                    ).length;
+
+                    for (let sIdx = 0; sIdx < validSlots.length; sIdx++) {
+                        const slot = validSlots[sIdx];
+                        const sameSlotSubs = state.subjects.filter(
+                            s => s.gradeId === gradeId && !isSubjectOutsideSchedule(s) && s.dayIndex === dIdx && s.slotId === slot.id
+                        );
+                        const isOccupied = sameSlotSubs.length > 0;
+
+                        // ตรวจสอบครูผู้สอนชนกันในวันและช่วงเวลาเดียวกันข้ามชั้น
+                        let teacherConflict = 0;
+                        if (subTeacherSet.size > 0) {
+                            const sameDaySlotOtherGrades = state.subjects.filter(
+                                s => s.gradeId !== gradeId && !isSubjectOutsideSchedule(s) && s.dayIndex === dIdx && s.slotId === slot.id
+                            );
+                            for (const other of sameDaySlotOtherGrades) {
+                                if ((other.teachers || []).some(t => subTeacherSet.has(normalizePersonName(t.name)))) {
+                                    teacherConflict++;
+                                }
+                            }
+                        }
+
+                        const slotDefaultDur = getSlotDefaultDuration(slot, validSlots, sIdx);
+                        const durMismatchPenalty = (Number(sub.duration) || 60) === slotDefaultDur ? 0 : 15;
+
+                        const score = (isOccupied ? 10000 : 0) + (teacherConflict * 500) + (dayCount * 30) + durMismatchPenalty + sIdx;
+                        if (score < bestScore) {
+                            bestScore = score;
+                            bestChoice = { dIdx, slotId: slot.id };
+                        }
+                    }
+                }
+
+                if (bestChoice) {
+                    sub.dayIndex = bestChoice.dIdx;
+                    sub.slotId = bestChoice.slotId;
+                    placedCount++;
+                }
+            });
+
+            return placedCount;
         }
 
-        function handleDragOver(e) {
-            e.preventDefault();
-            e.currentTarget.classList.add('dragover');
-        }
-
-        function handleDragLeave(e) {
-            e.currentTarget.classList.remove('dragover');
-        }
-
-        function handleDropOnSlot(e, dayIndex, slotId) {
-            e.preventDefault();
-            e.currentTarget.classList.remove('dragover');
-            const subjectId = e.dataTransfer.getData('text/plain');
-            if (!subjectId) return;
-            assignSubjectToSlot(subjectId, dayIndex, slotId);
-        }
-
-        function handleDropOnUnscheduled(e) {
-            e.preventDefault();
-            e.currentTarget.classList.remove('dragover');
-            const subjectId = e.dataTransfer.getData('text/plain');
-            if (!subjectId) return;
-            const sub = state.subjects.find(s => s.id === subjectId);
-            if (!sub) return;
-            sub.dayIndex = null;
-            sub.slotId = null;
+        function autoScheduleGrade(gradeId) {
+            const grade = getGradeObj(gradeId);
+            const placed = scheduleUnplacedSubjectsForGrade(gradeId);
+            if (placed === 0) {
+                showToast(`ไม่มีรายวิชารอจัดตารางใน ${grade.short} แล้ว`, 'info');
+                return;
+            }
             saveState('saveSubjects', { subjects: state.subjects });
-            showToast(`นำวิชา ${sub.code} ออกจากตารางแล้ว`, 'info');
+            showToast(`จัดตารางสอบอัตโนมัติให้ ${grade.short} จำนวน ${placed} รายวิชาเรียบร้อยแล้ว`, 'success');
+            render();
+        }
+
+        function autoScheduleAll() {
+            const grades = getGradeGroups();
+            let totalPlaced = 0;
+            grades.forEach(g => {
+                totalPlaced += scheduleUnplacedSubjectsForGrade(g.id);
+            });
+            if (totalPlaced === 0) {
+                showToast('รายวิชาสอบในตารางของทุกระดับชั้นถูกจัดครบแล้ว', 'info');
+                return;
+            }
+            saveState('saveSubjects', { subjects: state.subjects });
+            showToast(`จัดตารางสอบอัตโนมัติครบทุกชั้น จำนวน ${totalPlaced} รายวิชาเรียบร้อยแล้ว`, 'success');
             render();
         }
 
