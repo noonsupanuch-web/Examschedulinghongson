@@ -1549,6 +1549,21 @@
             return state.settings.termSubtitle || 'ภาคเรียนที่ 1 ปีการศึกษา 2569';
         }
 
+        function getScheduleHeaderHtml(subtitleText = '') {
+            const logoHtml = state.settings.logoDataUrl
+                ? `<img src="${state.settings.logoDataUrl}" alt="ตราโรงเรียน" class="w-14 h-14 object-contain mx-auto mb-1.5">`
+                : '';
+            return `
+                <div class="text-center mb-4">
+                    ${logoHtml}
+                    <div class="text-xs sm:text-sm font-semibold">${escapeHtml(state.settings.schoolName)}</div>
+                    <div class="text-lg sm:text-xl doc-bold leading-tight mt-0.5">${escapeHtml(getExamMainTitle())}</div>
+                    <div class="text-sm sm:text-base doc-bold leading-snug mt-0.5">${escapeHtml(getTermSubtitle())}</div>
+                    ${subtitleText ? `<div class="text-sm sm:text-base doc-bold mt-1">${escapeHtml(subtitleText)}</div>` : ''}
+                </div>
+            `;
+        }
+
         function applyTheme() {
             const root = document.documentElement;
             root.style.setProperty('--theme-primary', state.settings.themePrimary || '#1e3a8a');
@@ -3787,66 +3802,89 @@
         }
 
         // ==========================================
-        // 6.5 DRAG & DROP HANDLERS FOR SCHEDULE BUILDER
+        // 7. VIEW 3: SCHEDULE PREVIEW & EXPORT HELPERS
         // ==========================================
-        let draggedSubjectId = null;
+        function renderExportTypographyBar() {
+            const currentFont = state.settings.exportFont || "'Sarabun', sans-serif";
+            const currentSize = state.settings.exportFontSize || '14px';
+            const currentColor = state.settings.exportTextColor || '#111827';
+            const currentWeight = state.settings.exportFontWeight || '400';
 
-        function handleDragStart(event, subjectId) {
-            draggedSubjectId = subjectId;
-            if (event.dataTransfer) {
-                event.dataTransfer.effectAllowed = 'move';
-                event.dataTransfer.setData('text/plain', subjectId);
-            }
+            const fontOptions = EXPORT_FONTS.map(f =>
+                `<option value="${escapeHtml(f.value)}" ${currentFont === f.value ? 'selected' : ''}>${escapeHtml(f.label)}</option>`
+            ).join('');
+
+            const sizes = ['12px', '13px', '14px', '15px', '16px', '18px'];
+            const sizeOptions = sizes.map(sz =>
+                `<option value="${sz}" ${currentSize === sz ? 'selected' : ''}>${sz}</option>`
+            ).join('');
+
+            return `
+                <div class="mt-4 pt-3.5 border-t border-gray-100 flex flex-wrap items-center gap-3 text-xs">
+                    <span class="font-bold text-gray-700 flex items-center gap-1.5">
+                        <i class="fas fa-font theme-text"></i> ปรับรูปแบบตัวอักษรเอกสารส่งออก:
+                    </span>
+                    <div class="flex flex-wrap items-center gap-2">
+                        <select aria-label="แบบอักษรส่งออก" onchange="updateExportTypography('exportFont', this.value)"
+                            class="border border-gray-300 rounded-xl px-2.5 py-1.5 bg-white text-gray-700 outline-none focus:ring-2 focus:ring-blue-500">
+                            ${fontOptions}
+                        </select>
+                        <select aria-label="ขนาดตัวอักษรส่งออก" onchange="updateExportTypography('exportFontSize', this.value)"
+                            class="border border-gray-300 rounded-xl px-2.5 py-1.5 bg-white text-gray-700 outline-none focus:ring-2 focus:ring-blue-500">
+                            ${sizeOptions}
+                        </select>
+                        <select aria-label="น้ำหนักตัวอักษรส่งออก" onchange="updateExportTypography('exportFontWeight', this.value)"
+                            class="border border-gray-300 rounded-xl px-2.5 py-1.5 bg-white text-gray-700 outline-none focus:ring-2 focus:ring-blue-500">
+                            <option value="400" ${currentWeight === '400' ? 'selected' : ''}>น้ำหนักปกติ</option>
+                            <option value="500" ${currentWeight === '500' ? 'selected' : ''}>น้ำหนักปานกลาง</option>
+                            <option value="600" ${currentWeight === '600' ? 'selected' : ''}>กึ่งหนา</option>
+                            <option value="700" ${currentWeight === '700' ? 'selected' : ''}>ตัวหนาทั้งหมด</option>
+                        </select>
+                        <label class="inline-flex items-center gap-1.5 border border-gray-300 rounded-xl px-2.5 py-1 bg-white text-gray-700 cursor-pointer" title="เลือกสีตัวอักษรในตาราง">
+                            <span>สีตัวอักษร</span>
+                            <input type="color" value="${escapeHtml(currentColor)}" onchange="updateExportTypography('exportTextColor', this.value)"
+                                class="w-5 h-5 rounded cursor-pointer border-0 bg-transparent p-0">
+                        </label>
+                        <button type="button" onclick="resetExportTypography()"
+                            class="px-2.5 py-1.5 rounded-xl bg-gray-100 hover:bg-gray-200 text-gray-600 font-semibold transition" title="คืนค่าตัวอักษรมาตรฐาน">
+                            <i class="fas fa-undo mr-1"></i>ค่าเริ่มต้น
+                        </button>
+                    </div>
+                </div>
+            `;
         }
 
-        function handleDragOver(event) {
-            event.preventDefault();
-            if (event.dataTransfer) {
-                event.dataTransfer.dropEffect = 'move';
-            }
-            const zone = event.currentTarget;
-            if (zone && zone.classList) {
-                zone.classList.add('dragover');
-            }
+        function updateExportTypography(prop, value) {
+            state.settings[prop] = value;
+            applyTheme();
+            saveState('saveSettings', { settings: state.settings, isSchedulePublished: state.isSchedulePublished });
         }
 
-        function handleDragLeave(event) {
-            const zone = event.currentTarget;
-            if (zone && zone.classList && !zone.contains(event.relatedTarget)) {
-                zone.classList.remove('dragover');
-            }
-        }
-
-        function handleDropOnSlot(event, dayIndex, slotId) {
-            event.preventDefault();
-            const zone = event.currentTarget;
-            if (zone && zone.classList) {
-                zone.classList.remove('dragover');
-            }
-            const subjectId = (event.dataTransfer && event.dataTransfer.getData('text/plain')) || draggedSubjectId;
-            draggedSubjectId = null;
-            if (!subjectId) return;
-            assignSubjectToSlot(subjectId, dayIndex, slotId);
-        }
-
-        function handleDropOnUnscheduled(event) {
-            event.preventDefault();
-            const zone = event.currentTarget;
-            if (zone && zone.classList) {
-                zone.classList.remove('dragover');
-            }
-            const subjectId = (event.dataTransfer && event.dataTransfer.getData('text/plain')) || draggedSubjectId;
-            draggedSubjectId = null;
-            if (!subjectId) return;
-
-            const sub = state.subjects.find(s => s.id === subjectId);
-            if (!sub || (sub.dayIndex === null && sub.slotId === null)) return;
-
-            sub.dayIndex = null;
-            sub.slotId = null;
-            saveState('saveSubjects', { subjects: state.subjects });
-            showToast(`นำวิชา ${sub.code} กลับไปยังช่องรอจัดตารางแล้ว`, 'info');
+        function resetExportTypography() {
+            state.settings.exportFont = "'Sarabun', sans-serif";
+            state.settings.exportFontSize = '14px';
+            state.settings.exportTextColor = '#111827';
+            state.settings.exportFontWeight = '400';
+            applyTheme();
+            saveState('saveSettings', { settings: state.settings, isSchedulePublished: state.isSchedulePublished });
+            showToast('คืนค่ารูปแบบตัวอักษรเอกสารส่งออกเป็นค่าเริ่มต้นแล้ว', 'info');
             render();
+        }
+
+        function getScheduleHeaderHtml(subtitleOrGrade = '') {
+            const logoHtml = state.settings.logoDataUrl
+                ? `<img src="${state.settings.logoDataUrl}" alt="ตราโรงเรียน" class="w-14 h-14 object-contain mx-auto mb-1.5">`
+                : '';
+
+            return `
+                <div class="text-center mb-4">
+                    ${logoHtml}
+                    <div class="text-xs sm:text-sm font-semibold">${escapeHtml(state.settings.schoolName)}</div>
+                    <div class="text-lg sm:text-xl doc-bold leading-tight mt-0.5">${escapeHtml(getExamMainTitle())}</div>
+                    <div class="text-sm sm:text-base doc-bold leading-snug mt-0.5">${escapeHtml(getTermSubtitle())}</div>
+                    ${subtitleOrGrade ? `<div class="text-sm sm:text-base doc-bold theme-text mt-1">${escapeHtml(subtitleOrGrade)}</div>` : ''}
+                </div>
+            `;
         }
 
         function renderExportView() {
@@ -4707,83 +4745,8 @@
                 <div class="text-center mb-3">
                     ${logoHtml}
                     <div class="text-xs font-semibold">${escapeHtml(settings.schoolName)}</div>
-                    <div class="text-base sm:text-lg doc-bold leading-tight mt-0.5">แบบฟอร์มลงชื่อรับ - ส่งข้อสอบและกระดาษคำตอบ (ตารางสอบ${escapeHtml(settings.examType === 'กลางภาค' ? 'กลางภาค' : 'ปลายภาค')})</div>
+                    <div class="text-base sm:text-lg doc-bold leading-tight mt-0.5">บัญชีรวมรับ - ส่งข้อสอบประจำวัน โต๊ะกลางงานวัดผล (ตารางสอบ${escapeHtml(settings.examType === 'กลางภาค' ? 'กลางภาค' : 'ปลายภาค')})</div>
                     <div class="text-xs sm:text-sm doc-bold mt-0.5">${escapeHtml(settings.termSubtitle || getTermSubtitle())}</div>
-                    <div class="mt-1.5 flex flex-wrap items-center justify-center gap-x-4 gap-y-1 text-xs sm:text-sm">
-                        <span>ระดับชั้น: <strong class="doc-bold">${escapeHtml(grade.name)}</strong></span>
-                        <span>ห้องสอบ: <strong class="doc-bold theme-text">${escapeHtml(roomName)}</strong></span>
-                        <span>วันสอบที่ ${dayIndex + 1}: <strong class="doc-bold">${escapeHtml(dayLabel)}</strong></span>
-                    </div>
-                </div>
-                <div class="overflow-x-auto">
-                    <table class="w-full border-collapse handover-table text-xs">
-                        <thead>
-                            <tr class="bg-gray-100 text-center">
-                                <th rowspan="2" class="border border-gray-800 p-1.5 w-[34px]">ที่</th>
-                                <th rowspan="2" class="border border-gray-800 p-1.5 w-[90px]">เวลาสอบ</th>
-                                <th rowspan="2" class="border border-gray-800 p-1.5 w-[72px]">รหัสวิชา</th>
-                                <th rowspan="2" class="border border-gray-800 p-1.5">รายวิชา</th>
-                                <th rowspan="2" class="border border-gray-800 p-1.5">ครูผู้สอนประจำห้อง</th>
-                                <th rowspan="2" class="border border-gray-800 p-1.5 w-[48px]">จำนวน<br>(ชุด)</th>
-                                <th colspan="2" class="border border-gray-800 p-1">ครูผู้สอนส่งข้อสอบ</th>
-                                <th colspan="2" class="border border-gray-800 p-1">กรรมการคุมสอบรับข้อสอบ</th>
-                                <th colspan="2" class="border border-gray-800 p-1">กรรมการคุมสอบส่งคืน</th>
-                                <th rowspan="2" class="border border-gray-800 p-1.5 w-[95px]">ผู้ตรวจรับคืน<br>(ลงชื่อ)</th>
-                            </tr>
-                            <tr class="bg-gray-50 text-center">
-                                <th class="border border-gray-800 p-1 w-[105px]">ลงชื่อ</th>
-                                <th class="border border-gray-800 p-1 w-[56px]">เวลา</th>
-                                <th class="border border-gray-800 p-1 w-[105px]">ลงชื่อ</th>
-                                <th class="border border-gray-800 p-1 w-[56px]">เวลา</th>
-                                <th class="border border-gray-800 p-1 w-[105px]">ลงชื่อ</th>
-                                <th class="border border-gray-800 p-1 w-[56px]">เวลา</th>
-                            </tr>
-                        </thead>
-                        <tbody>${rowsHtml}</tbody>
-                    </table>
-                </div>
-                ${buildHandoverSignatureFooterHtml(settings)}
-            `;
-        }
-
-        function buildDeskDayHandoverSheetHtml(grade, roomsList, dayIndex, dayLabel, subjectsSource = state.subjects, settingsOverride = null) {
-            const settings = settingsOverride ? ensureSettingsIntegrity(settingsOverride) : state.settings;
-            const logoHtml = settings.logoDataUrl
-                ? `<img src="${settings.logoDataUrl}" alt="ตราโรงเรียน" class="w-12 h-12 object-contain mx-auto mb-1">`
-                : '';
-
-            const flatRows = [];
-            (roomsList || []).forEach(roomName => {
-                const items = getRoomExamRowsForDay(grade, roomName, dayIndex, subjectsSource).filter(r => !r.isLunch);
-                items.forEach(item => {
-                    flatRows.push({ roomName, ...item });
-                });
-            });
-
-            const rowsHtml = flatRows.length > 0
-                ? flatRows.map((item, idx) => `
-                    <tr>
-                        <td class="sig-row-cell border border-gray-800 p-1.5 text-center">${idx + 1}</td>
-                        <td class="sig-row-cell border border-gray-800 p-1.5 text-center doc-bold whitespace-nowrap">${escapeHtml(item.roomName)}</td>
-                        <td class="sig-row-cell border border-gray-800 p-1.5 text-center whitespace-nowrap">${escapeHtml(item.timeText)}</td>
-                        <td class="sig-row-cell border border-gray-800 p-1.5 text-center doc-bold whitespace-nowrap">${escapeHtml(item.code)}</td>
-                        <td class="sig-row-cell border border-gray-800 p-1.5">${escapeHtml(item.name)}</td>
-                        <td class="sig-row-cell border border-gray-800 p-1.5">${escapeHtml(item.teacher)}</td>
-                        <td class="sig-row-cell border border-gray-800 p-1.5 w-[105px]"></td>
-                        <td class="sig-row-cell border border-gray-800 p-1.5 text-center w-[56px]"></td>
-                        <td class="sig-row-cell border border-gray-800 p-1.5 w-[105px]"></td>
-                        <td class="sig-row-cell border border-gray-800 p-1.5 text-center w-[56px]"></td>
-                        <td class="sig-row-cell border border-gray-800 p-1.5 w-[95px]"></td>
-                    </tr>
-                `).join('')
-                : `<tr><td colspan="11" class="border border-gray-800 p-6 text-center text-gray-500">ไม่มีรายการสอบในวัน${escapeHtml(dayLabel)}</td></tr>`;
-
-            return `
-                <div class="text-center mb-3">
-                    ${logoHtml}
-                    <div class="text-xs font-semibold">${escapeHtml(state.settings.schoolName)}</div>
-                    <div class="text-base sm:text-lg doc-bold leading-tight mt-0.5">บัญชีรวมรับ - ส่งข้อสอบประจำวัน โต๊ะกลางงานวัดผล (${escapeHtml(getExamMainTitle())})</div>
-                    <div class="text-xs sm:text-sm doc-bold mt-0.5">${escapeHtml(getTermSubtitle())}</div>
                     <div class="mt-1 text-xs sm:text-sm">
                         ระดับชั้น: <strong class="doc-bold">${escapeHtml(grade.name)}</strong> &nbsp;|&nbsp;
                         วันสอบที่ ${dayIndex + 1}: <strong class="doc-bold theme-text">${escapeHtml(dayLabel)}</strong>
@@ -7715,14 +7678,35 @@
                 state.currentView = 'teacher';
             }
 
-            if (state.currentView === 'teacher') {
-                contentEl.innerHTML = renderTeacherView();
-            } else if (state.currentView === 'admin') {
-                contentEl.innerHTML = renderAdminView();
-            } else if (state.currentView === 'export') {
-                contentEl.innerHTML = renderExportView();
-            } else if (state.currentView === 'settings') {
-                contentEl.innerHTML = renderSettingsView();
+            try {
+                if (state.currentView === 'teacher') {
+                    contentEl.innerHTML = renderTeacherView();
+                } else if (state.currentView === 'admin') {
+                    contentEl.innerHTML = renderAdminView();
+                } else if (state.currentView === 'export') {
+                    contentEl.innerHTML = renderExportView();
+                } else if (state.currentView === 'settings') {
+                    contentEl.innerHTML = renderSettingsView();
+                }
+            } catch (err) {
+                console.error('Render View Error:', err);
+                contentEl.innerHTML = `
+                    <div class="bg-white rounded-2xl shadow-sm border border-red-200 p-6 sm:p-8 text-center max-w-lg mx-auto my-6 space-y-3">
+                        <div class="w-12 h-12 rounded-2xl bg-red-100 text-red-600 flex items-center justify-center mx-auto">
+                            <i class="fas fa-exclamation-triangle text-xl"></i>
+                        </div>
+                        <h3 class="text-base font-bold text-gray-800">เกิดข้อผิดพลาดในการแสดงผลหน้านี้</h3>
+                        <p class="text-xs text-red-600 font-mono bg-red-50 p-2.5 rounded-xl break-words">${escapeHtml(err && err.message ? err.message : String(err))}</p>
+                        <div class="flex justify-center gap-2 pt-1">
+                            <button type="button" onclick="render()" class="theme-btn px-4 py-2 rounded-xl text-xs font-bold shadow-sm">
+                                <i class="fas fa-redo mr-1"></i>ลองโหลดใหม่
+                            </button>
+                            <button type="button" onclick="switchView('teacher')" class="px-4 py-2 rounded-xl text-xs font-bold bg-gray-100 hover:bg-gray-200 text-gray-700">
+                                กลับหน้าแรก
+                            </button>
+                        </div>
+                    </div>
+                `;
             }
         }
 
