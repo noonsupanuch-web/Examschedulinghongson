@@ -1236,7 +1236,18 @@
                     const res = await cloudRequest(action, reqPayload);
                     if (res && res.status === 'ok') {
                         if (action === 'addSubject' && res.data && Array.isArray(res.data.subjects)) {
-                            state.subjects = res.data.subjects;
+                            const localModeMap = new Map(
+                                (state.subjects || []).map(s => [s.id, s.examMode])
+                            );
+                            if (reqPayload && reqPayload.subject && reqPayload.subject.id) {
+                                localModeMap.set(reqPayload.subject.id, reqPayload.subject.examMode);
+                            }
+                            state.subjects = res.data.subjects.map(s => {
+                                if (!s.examMode && localModeMap.has(s.id)) {
+                                    return { ...s, examMode: localModeMap.get(s.id) };
+                                }
+                                return s;
+                            });
                             saveState(null);
                             render();
                         }
@@ -3095,6 +3106,11 @@
 
             if (existing) {
                 existing.teachers.push(teacherObj);
+                existing.examMode = examMode;
+                if (examMode === 'outside') {
+                    existing.dayIndex = null;
+                    existing.slotId = null;
+                }
                 showToast(`รวมครู ${teacherName} เข้าสอบพร้อมวิชา ${existing.code} เรียบร้อยแล้ว`, 'success');
             } else {
                 state.subjects.push({
