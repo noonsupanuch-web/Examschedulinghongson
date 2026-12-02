@@ -568,7 +568,11 @@ function readSubjectsSheet_(sheet) {
     try {
       teachers = JSON.parse(String(r[7] || '[]'));
     } catch (e) {
-      teachers = [];
+      try {
+        teachers = JSON.parse(String(r[8] || '[]'));
+      } catch (e2) {
+        teachers = [];
+      }
     }
     const rawDay = r[5];
     const dayIndex = (rawDay === '' || rawDay === null || rawDay === undefined) ? null : Number(rawDay);
