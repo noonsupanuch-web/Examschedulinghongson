@@ -7731,5 +7731,1256 @@
             }
         };
     </script>
+    <!-- ============================================================================
+     ชุดอัปเดต ExamScheduler สำหรับ GitHub Pages (Production Live Patch v4.1)
+     1) แก้ไขปุ่ม "เปลี่ยนสอบนอกตาราง" / "เปลี่ยนเป็นสอบในตาราง" + ซิงก์ Code.gs (รองรับ *.github.io)
+     2) เรียงรายวิชาของครูที่ล็อกอินให้แสดงเป็นลำดับแรก แล้วตามด้วยวิชาของครูท่านอื่น
+        จัดกลุ่มเรียงตามลำดับการกรอกเข้ามาของแต่ละคน (โดยไม่กระทบตารางสอบหลักและชีต)
+     3) เมื่อกดรีโหลด (F5) ยังคงอยู่หน้าเดิม (จำแท็บเมนู ระดับชั้น ตำแหน่งเลื่อนหน้าจอ และสถานะล็อกอิน)
+     วิธีใช้บน GitHub: วางโค้ดทั้งหมดนี้ก่อนบรรทัด </body> ในไฟล์ index.html แล้วกด Commit changes
+     ============================================================================ -->
+<script>
+(function () {
+    if (window.__EXAM_SCHEDULER_PATCH_V4__) return;
+    window.__EXAM_SCHEDULER_PATCH_V4__ = true;
+
+    const RELOAD_STATE_KEY = 'exam_scheduler_reload_state_v2';
+    const FALLBACK_GAS_API_URL = 'https://script.google.com/macros/s/AKfycbzwJbbzlTBAc8wgnNErXngJr0BotHkse0XmIHDp65z1KEYWntRtLjYCKR6euHPz6Bsq/exec';
+    // ------------------------------------------------------------------------
+    // A. SHARED HELPERS (ดึงข้อมูลรายวิชา + ตรวจชื่อครูที่กำลังล็อกอิน)
+    // ------------------------------------------------------------------------
+    function isOutsideExamSubject_(sub) {
+        return Boolean(sub && (sub.examMode === 'outside' || sub.examMode === 'out_of_schedule'));
+    }
+
+    function getSubjectsList_() {
+        if (typeof state !== 'undefined' && state && Array.isArray(state.subjects)) return state.subjects;
+        if (typeof appState !== 'undefined' && appState && Array.isArray(appState.subjects)) return appState.subjects;
+        if (typeof subjects !== 'undefined' && Array.isArray(subjects)) return subjects;
+        try {
+            const key = typeof STORAGE_KEY !== 'undefined' ? STORAGE_KEY : 'exam_scheduler_hss_v3';
+            const raw = localStorage.getItem(key);
+            if (raw) {
+                const parsed = JSON.parse(raw);
+                if (parsed && Array.isArray(parsed.subjects)) return parsed.subjects;
+            }
+        } catch (e) {}
+        return null;
+    }
+
+    function normalizeTeacherName_(name) {
+        return String(name || '')
+            .replace(/\s+/g, ' ')
+            .trim();
+    }
+
+    function stripThaiPrefix_(name) {
+        return normalizeTeacherName_(name)
+            .replace(/^(คุณครู|ครู|อาจารย์|ว่าที่\s*ร\.ต\.|ดร\.|ผศ\.|รศ\.|นาย|นางสาว|นาง|น\.ส\.)\s*/i, '')
+            .trim();
+    }
+
+    function isSameTeacherName_(nameA, nameB) {
+        const a = normalizeTeacherName_(nameA);
+        const b = normalizeTeacherName_(nameB);
+        if (!a || !b) return false;
+        if (a === b) return true;
+        const sa = stripThaiPrefix_(a);
+        const sb = stripThaiPrefix_(b);
+        return Boolean(sa && sb && sa === sb);
+    }
+
+    function getCurrentLoggedInTeacherName_() {
+        // 1) ตรวจจาก state / currentUser ของระบบหลัก
+        const userCandidates = [
+            typeof state !== 'undefined' && state ? state.currentUser : null,
+            typeof appState !== 'undefined' && appState ? appState.currentUser : null,
+            typeof currentUser !== 'undefined' ? currentUser : null,
+            window.currentUser || null
+        ];
+        for (let i = 0; i < userCandidates.length; i++) {
+            const u = userCandidates[i];
+            if (u && typeof u === 'object' && u.name) {
+                return normalizeTeacherName_(u.name);
+            }
+        }
+
+        // 2) ตรวจจากแถบ Navigation Bar (#nav-user-name หรือ #nav-user-name-mobile)
+        const navDesktop = document.getElementById('nav-user-name');
+        if (navDesktop && navDesktop.textContent && navDesktop.textContent.trim()) {
+            return normalizeTeacherName_(navDesktop.textContent);
+        }
+        const navMobile = document.getElementById('nav-user-name-mobile');
+        if (navMobile && navMobile.textContent && navMobile.textContent.trim()) {
+            return normalizeTeacherName_(navMobile.textContent);
+        }
+        return '';
+    }
+
+    function getSubjectTeacherNames_(sub) {
+        if (!sub) return [];
+        const names = [];
+        if (Array.isArray(sub.teachers)) {
+            sub.teachers.forEach(function (t) {
+                const n = normalizeTeacherName_(typeof t === 'string' ? t : (t && t.name));
+                if (n) names.push(n);
+            });
+        }
+        if (names.length === 0 && sub.teacherName) {
+            names.push(normalizeTeacherName_(sub.teacherName));
+        }
+        if (names.length === 0 && sub.createdBy) {
+            names.push(normalizeTeacherName_(sub.createdBy));
+        }
+        return names;
+    }
+
+    function isOwnSubject_(sub, currentTeacherName) {
+        if (!sub || !currentTeacherName) return false;
+        const names = getSubjectTeacherNames_(sub);
+        return names.some(function (n) { return isSameTeacherName_(n, currentTeacherName); });
+    }
+
+    function getPrimaryTeacherKey_(sub) {
+        const names = getSubjectTeacherNames_(sub);
+        if (names.length === 0) return '__unknown__';
+        return stripThaiPrefix_(names[0]) || names[0];
+    }
+
+    /**
+     * ฟังก์ชันจัดเรียงรายวิชา (ไม่แก้ไข array ต้นฉบับที่ส่งบันทึกขึ้น Google Sheets):
+     * 1) วิชาของครูที่กำลังล็อกอินอยู่ขึ้นเป็นลำดับแรกทั้งหมด (คงลำดับที่กรอก)
+     * 2) ตามด้วยวิชาของครูท่านอื่น จัดกลุ่มเป็นชุดตามแต่ละคน เรียงตามลำดับที่ครูแต่ละคนกรอกเข้ามา
+     */
+    window.sortSubjectsForCurrentTeacher = function (subjectsList, overrideTeacherName) {
+        if (!Array.isArray(subjectsList)) return [];
+        const currentName = normalizeTeacherName_(overrideTeacherName || getCurrentLoggedInTeacherName_());
+
+        // กำหนดลำดับการปรากฏตัวครั้งแรกของครูแต่ละคน (ตามลำดับที่กรอกเข้ามาจริง)
+        const teacherOrderMap = new Map();
+        let nextRank = 1;
+        subjectsList.forEach(function (sub) {
+            const key = getPrimaryTeacherKey_(sub);
+            if (!teacherOrderMap.has(key)) {
+                teacherOrderMap.set(key, nextRank++);
+            }
+        });
+
+        return subjectsList
+            .map(function (sub, originalIndex) {
+                const mine = isOwnSubject_(sub, currentName);
+                const key = getPrimaryTeacherKey_(sub);
+                return {
+                    sub: sub,
+                    originalIndex: originalIndex,
+                    isMine: mine,
+                    teacherRank: mine ? 0 : (teacherOrderMap.get(key) || 999999)
+                };
+            })
+            .sort(function (a, b) {
+                if (a.teacherRank !== b.teacherRank) return a.teacherRank - b.teacherRank;
+                return a.originalIndex - b.originalIndex;
+            })
+            .map(function (item) { return item.sub; });
+    };
+
+    function notifyUser_(msg, type) {
+        if (typeof showToast === 'function') {
+            showToast(msg, type || 'info');
+            return;
+        }
+        const box = document.createElement('div');
+        box.style.cssText = 'position:fixed;top:16px;right:16px;z-index:99999;padding:12px 16px;border-radius:12px;color:#fff;font-size:13px;font-weight:600;box-shadow:0 10px 25px rgba(0,0,0,.2);background:' + (type === 'error' ? '#dc2626' : '#059669');
+        box.textContent = msg;
+        document.body.appendChild(box);
+        setTimeout(function () { box.remove(); }, 3200);
+    }
+
+    // ------------------------------------------------------------------------
+    // B. AUTOMATIC DOM REORDERING (จัดเรียงหน้าแสดงรายวิชาให้อัตโนมัติ)
+    // ------------------------------------------------------------------------
+    let isReorderingDom_ = false;
+    let reorderTimer_ = null;
+
+    function resolveSingleSubjectForElement_(el, list) {
+        if (!el || el.nodeType !== 1 || !Array.isArray(list) || list.length === 0) return null;
+
+        // ข้าม element ของตารางสอบหลัก / เอกสารส่งออก / แถวพักกลางวัน / Modal
+        if (el.classList.contains('lunch-row') || el.classList.contains('dropzone')) return null;
+        if (el.querySelector && el.querySelector('.dropzone')) return null;
+
+        // 1) ตรวจจาก data-subject-id หรือ data-id โดยตรง
+        const attrId = el.getAttribute('data-subject-id') || el.getAttribute('data-id');
+        if (attrId) {
+            const foundByAttr = list.find(function (s) { return String(s.id) === String(attrId); });
+            if (foundByAttr) return foundByAttr;
+        }
+
+        // 2) ตรวจจากปุ่มภายในที่มี onclick อ้างอิง id ของรายวิชาเพียง 1 วิชา
+        const matchedIds = new Set();
+        const actionNodes = el.querySelectorAll('[onclick], [data-subject-id]');
+        for (let i = 0; i < actionNodes.length; i++) {
+            const node = actionNodes[i];
+            const dId = node.getAttribute('data-subject-id');
+            if (dId) {
+                const sMatch = list.find(function (s) { return String(s.id) === String(dId); });
+                if (sMatch) matchedIds.add(String(sMatch.id));
+            }
+            const rawOnclick = node.getAttribute('onclick') || '';
+            const tokens = rawOnclick.match(/['"]([^'"]+)['"]/g);
+            if (tokens) {
+                for (let j = 0; j < tokens.length; j++) {
+                    const tok = tokens[j].slice(1, -1).trim();
+                    const sMatch = list.find(function (s) { return String(s.id) === tok; });
+                    if (sMatch) matchedIds.add(String(sMatch.id));
+                }
+            }
+            if (matchedIds.size > 1) return null; // container นี้ครอบหลายวิชา ไม่ใช่การ์ดเดี่ยว
+        }
+        if (matchedIds.size === 1) {
+            const onlyId = Array.from(matchedIds)[0];
+            return list.find(function (s) { return String(s.id) === onlyId; }) || null;
+        }
+
+        // 3) ตรวจจากข้อความ (รหัสวิชา + ชื่อวิชา) โดยต้องตรงเพียง 1 วิชาเท่านั้น
+        const text = (el.innerText || el.textContent || '').trim();
+        if (!text || text.length > 1400) return null;
+        // ป้องกันแถวตารางสอบที่มีช่วงเวลาเช่น 09.00-10.00 น. หรือพักกลางวัน
+        if (text.indexOf('พักรับประทานอาหารกลางวัน') !== -1) return null;
+        if (el.tagName === 'TR') {
+            const firstCell = el.cells && el.cells[0] ? (el.cells[0].textContent || '').trim() : '';
+            if (/^\d{1,2}[.:]\d{2}\s*[-–]/.test(firstCell)) return null;
+        }
+
+        const activeGrade = (typeof state !== 'undefined' && state && (state.selectedGradeId || state.activeGradeId || state.currentGradeId)) || '';
+        const textMatches = list.filter(function (s) {
+            return s.code && text.indexOf(s.code) !== -1 && (!s.name || text.indexOf(s.name) !== -1);
+        });
+        if (textMatches.length === 1) return textMatches[0];
+        if (textMatches.length > 1) {
+            const uniqueCodes = new Set(textMatches.map(function (s) { return String(s.code).trim().toUpperCase(); }));
+            if (uniqueCodes.size === 1) {
+                if (activeGrade) {
+                    const byGrade = textMatches.find(function (s) { return String(s.gradeId) === String(activeGrade); });
+                    if (byGrade) return byGrade;
+                }
+                return textMatches[0];
+            }
+        }
+        return null;
+    }
+
+    function applyOwnSubjectBadge_(el, isMine) {
+        if (!el || el.nodeType !== 1) return;
+        const existingBadge = el.querySelector('.own-subject-auto-badge');
+        if (!isMine) {
+            if (existingBadge) existingBadge.remove();
+            el.classList.remove('own-subject-highlight');
+            return;
+        }
+
+        if (el.tagName === 'TR') {
+            el.style.backgroundColor = '#eff6ff';
+            if (!existingBadge) {
+                const targetCell = (el.cells && el.cells.length > 2) ? el.cells[2] : (el.cells && el.cells[0]);
+                if (targetCell) {
+                    const badge = document.createElement('span');
+                    badge.className = 'own-subject-auto-badge no-print inline-flex items-center gap-1 ml-1.5 px-2 py-0.5 rounded-full text-[10px] font-bold bg-blue-600 text-white align-middle';
+                    badge.innerHTML = '<i class="fas fa-star text-[9px]"></i> วิชาของคุณ';
+                    targetCell.appendChild(badge);
+                }
+            }
+        } else {
+            el.classList.add('own-subject-highlight');
+            if (!existingBadge) {
+                const badge = document.createElement('span');
+                badge.className = 'own-subject-auto-badge no-print inline-flex items-center gap-1 mb-1.5 px-2 py-0.5 rounded-full text-[10px] font-bold bg-blue-600 text-white';
+                badge.innerHTML = '<i class="fas fa-star text-[9px]"></i> วิชาของคุณ';
+                el.insertBefore(badge, el.firstChild);
+            }
+        }
+    }
+
+    function reorderSubjectContainersInDom_() {
+        if (isReorderingDom_) return;
+        const list = getSubjectsList_();
+        if (!Array.isArray(list) || list.length === 0) return;
+
+        const root = document.getElementById('app-content') || document.body;
+        if (!root) return;
+
+        const currentName = getCurrentLoggedInTeacherName_();
+        const sortedList = window.sortSubjectsForCurrentTeacher(list, currentName);
+        const rankById = new Map();
+        sortedList.forEach(function (s, idx) {
+            rankById.set(String(s.id), idx);
+        });
+
+        isReorderingDom_ = true;
+        try {
+            const containers = root.querySelectorAll('tbody, div, ul, ol');
+            containers.forEach(function (container) {
+                if (!container || container.children.length < 1) return;
+                // ข้ามพื้นที่เอกสารส่งออก / ตารางลงชื่อ / Modal / ตารางจัดวางเวลาสอบ
+                if (container.closest('.export-doc-area, .handover-table, .sig-layout-table, #outside-exam-modal, #slot-modal, #confirm-modal, #edit-user-modal, #grade-config-modal, #term-archive-modal')) {
+                    return;
+                }
+                if (container.querySelector('.dropzone')) return;
+
+                const directChildren = Array.from(container.children);
+                const mapped = [];
+                let matchedCount = 0;
+
+                for (let i = 0; i < directChildren.length; i++) {
+                    const child = directChildren[i];
+                    const sub = resolveSingleSubjectForElement_(child, list);
+                    if (sub) {
+                        matchedCount++;
+                        mapped.push({
+                            el: child,
+                            sub: sub,
+                            rank: rankById.has(String(sub.id)) ? rankById.get(String(sub.id)) : 999999,
+                            domIdx: i
+                        });
+                    }
+                }
+
+                // ทำงานเฉพาะ container ที่ลูกส่วนใหญ่เป็นรายการวิชาเดี่ยว
+                if (matchedCount === 0 || matchedCount / directChildren.length < 0.6) return;
+
+                // อัปเดตไฮไลต์ "วิชาของคุณ" บนแต่ละรายการ
+                mapped.forEach(function (item) {
+                    applyOwnSubjectBadge_(item.el, isOwnSubject_(item.sub, currentName));
+                });
+
+                if (mapped.length < 2) return;
+
+                // ตรวจว่าลำดับใน DOM ต่างจากลำดับที่ต้องการหรือไม่
+                const desired = mapped.slice().sort(function (a, b) {
+                    if (a.rank !== b.rank) return a.rank - b.rank;
+                    return a.domIdx - b.domIdx;
+                });
+
+                let needsReorder = false;
+                for (let i = 0; i < mapped.length; i++) {
+                    if (mapped[i].el !== desired[i].el) {
+                        needsReorder = true;
+                        break;
+                    }
+                }
+
+                if (needsReorder) {
+                    const slotIndices = mapped.map(function (m) { return m.domIdx; });
+                    const updatedChildren = directChildren.slice();
+                    for (let i = 0; i < slotIndices.length; i++) {
+                        updatedChildren[slotIndices[i]] = desired[i].el;
+                    }
+                    const frag = document.createDocumentFragment();
+                    updatedChildren.forEach(function (node) {
+                        frag.appendChild(node);
+                    });
+                    container.appendChild(frag);
+                }
+
+                // หากเป็นตารางที่มีคอลัมน์ลำดับ 1, 2, 3... ให้รันเลขใหม่ให้เรียงสวย
+                if (container.tagName === 'TBODY') {
+                    const rows = Array.from(container.children).filter(function (tr) { return tr.tagName === 'TR' && tr.cells && tr.cells.length > 0; });
+                    const allNumericFirstCol = rows.length > 0 && rows.every(function (tr) {
+                        return /^\d+$/.test((tr.cells[0].textContent || '').trim());
+                    });
+                    if (allNumericFirstCol) {
+                        rows.forEach(function (tr, idx) {
+                            tr.cells[0].textContent = String(idx + 1);
+                        });
+                    }
+                }
+            });
+        } finally {
+            isReorderingDom_ = false;
+        }
+    }
+
+    function scheduleDomReorder_() {
+        if (isReorderingDom_) return;
+        if (reorderTimer_) clearTimeout(reorderTimer_);
+        reorderTimer_ = setTimeout(function () {
+            reorderTimer_ = null;
+            reorderSubjectContainersInDom_();
+        }, 45);
+    }
+
+    window.applyTeacherFirstSubjectSort = scheduleDomReorder_;
+
+    // เฝ้าดูการเปลี่ยนแปลงหน้าจอ (เปลี่ยนแท็บ, ล็อกอิน, เพิ่ม/แก้ไขรายวิชา) เพื่อจัดเรียงให้อัตโนมัติ
+    function startSubjectOrderObserver_() {
+        const observer = new MutationObserver(function () {
+            if (!isReorderingDom_) scheduleDomReorder_();
+        });
+        const appContent = document.getElementById('app-content');
+        if (appContent) {
+            observer.observe(appContent, { childList: true, subtree: true });
+        } else {
+            observer.observe(document.body, { childList: true, subtree: true });
+        }
+        const navUser = document.getElementById('nav-user-name');
+        if (navUser) {
+            observer.observe(navUser, { childList: true, characterData: true, subtree: true });
+        }
+        scheduleDomReorder_();
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', startSubjectOrderObserver_);
+    } else {
+        startSubjectOrderObserver_();
+    }
+
+    // ------------------------------------------------------------------------
+    // C. OUTSIDE EXAM MODE MODAL & CLICK INTERCEPTOR (แก้ปุ่มเปลี่ยนสอบนอกตาราง)
+    // ------------------------------------------------------------------------
+    function ensureOutsideModal_() {
+        let modal = document.getElementById('outside-exam-modal');
+        if (modal) return modal;
+
+        const host = document.createElement('div');
+        host.innerHTML = `
+        <div id="outside-exam-modal" class="fixed inset-0 z-[70] hidden items-center justify-center bg-black/55 p-4 no-print">
+            <div class="bg-white rounded-2xl shadow-2xl max-w-lg w-full border border-gray-200 overflow-hidden">
+                <div class="theme-bg text-white px-5 py-4 flex items-center justify-between" style="background-color: var(--theme-primary, #1e3a8a);">
+                    <div class="flex items-center gap-2.5 min-w-0">
+                        <i class="fas fa-exchange-alt text-lg flex-shrink-0"></i>
+                        <div class="min-w-0">
+                            <h3 id="outside-modal-title" class="font-bold text-base truncate">เปลี่ยนเป็นสอบนอกตาราง</h3>
+                            <p id="outside-modal-subject-info" class="text-xs text-white/85 truncate mt-0.5"></p>
+                        </div>
+                    </div>
+                    <button type="button" id="outside-modal-close-x" class="w-9 h-9 rounded-lg bg-white/15 hover:bg-white/25 flex items-center justify-center text-white transition flex-shrink-0">
+                        <i class="fas fa-times"></i>
+                    </button>
+                </div>
+                <form id="outside-exam-form" class="p-5 space-y-4">
+                    <input type="hidden" id="outside-modal-subject-id" value="">
+                    <input type="hidden" id="outside-modal-target-mode" value="outside">
+
+                    <div id="outside-modal-warning" class="hidden p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs leading-relaxed">
+                        <i class="fas fa-exclamation-triangle mr-1.5 text-amber-600"></i>
+                        <span>รายวิชานี้ถูกจัดลงวัน-เวลาสอบแล้ว เมื่อเปลี่ยนเป็นสอบนอกตาราง ระบบจะนำออกจากช่องเวลาสอบเดิมโดยอัตโนมัติ</span>
+                    </div>
+
+                    <div id="outside-modal-detail-group" class="space-y-2.5">
+                        <label for="outside-modal-detail" class="block text-xs font-bold text-gray-700">
+                            รูปแบบ / รายละเอียดการสอบนอกตาราง (เช่น สอบในคาบ, สอบปฏิบัติ, นัดสอบนอกเวลา)
+                        </label>
+                        <div class="flex flex-wrap gap-1.5">
+                            <button type="button" data-preset="สอบในคาบเรียนปกติ" class="outside-preset-btn px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 transition">+ สอบในคาบเรียนปกติ</button>
+                            <button type="button" data-preset="สอบปฏิบัติ / ทักษะ" class="outside-preset-btn px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 transition">+ สอบปฏิบัติ / ทักษะ</button>
+                            <button type="button" data-preset="ประเมินจากชิ้นงาน / โครงงาน" class="outside-preset-btn px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-purple-50 hover:bg-purple-100 text-purple-700 border border-purple-200 transition">+ ชิ้นงาน / โครงงาน</button>
+                            <button type="button" data-preset="สอบออนไลน์นอกเวลา" class="outside-preset-btn px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-amber-50 hover:bg-amber-100 text-amber-700 border border-amber-200 transition">+ สอบออนไลน์นอกเวลา</button>
+                        </div>
+                        <textarea id="outside-modal-detail" rows="3"
+                            placeholder="ระบุรายละเอียด เช่น สอบในคาบเรียนสัปดาห์ก่อนสอบปลายภาค หรือ สอบปฏิบัติห้องปฏิบัติการ..."
+                            class="w-full border border-gray-300 rounded-xl p-2.5 text-sm outline-none focus:ring-2 focus:ring-blue-500"></textarea>
+                    </div>
+
+                    <div id="outside-modal-inschedule-info" class="hidden p-3.5 rounded-xl bg-blue-50 border border-blue-200 text-blue-900 text-xs leading-relaxed">
+                        <i class="fas fa-info-circle mr-1.5 text-blue-600"></i>
+                        เมื่อเปลี่ยนกลับเป็น <strong>สอบในตาราง</strong> รายวิชานี้จะถูกย้ายไปอยู่ในรายการ "รอจัดวางลงตารางสอบ" เพื่อให้ลากวางหรือเลือกวัน-เวลาสอบได้ทันที
+                    </div>
+
+                    <div class="pt-3 border-t border-gray-100 flex justify-end gap-2">
+                        <button type="button" id="outside-modal-cancel-btn" class="px-4 py-2.5 rounded-xl text-xs sm:text-sm font-semibold bg-gray-100 hover:bg-gray-200 text-gray-700 transition">
+                            ยกเลิก
+                        </button>
+                        <button type="submit" id="outside-modal-submit-btn" class="theme-btn px-5 py-2.5 rounded-xl text-xs sm:text-sm font-bold shadow-sm transition flex items-center gap-1.5" style="background-color: var(--theme-accent, #2563eb); color: #fff;">
+                            <i class="fas fa-save"></i>
+                            <span id="outside-modal-submit-label">ยืนยันเปลี่ยนเป็นสอบนอกตาราง</span>
+                        </button>
+                    </div>
+                </form>
+            </div>
+        </div>`;
+
+        modal = host.firstElementChild;
+        document.body.appendChild(modal);
+
+        modal.addEventListener('click', function (ev) {
+            if (ev.target === modal) window.closeOutsideExamModal();
+        });
+        modal.querySelector('#outside-modal-close-x').addEventListener('click', window.closeOutsideExamModal);
+        modal.querySelector('#outside-modal-cancel-btn').addEventListener('click', window.closeOutsideExamModal);
+        modal.querySelector('#outside-exam-form').addEventListener('submit', window.handleConfirmOutsideExamMode);
+        modal.querySelectorAll('.outside-preset-btn').forEach(function (btn) {
+            btn.addEventListener('click', function () {
+                const preset = btn.getAttribute('data-preset') || '';
+                const input = document.getElementById('outside-modal-detail');
+                const cur = input.value.trim();
+                input.value = !cur ? preset : (cur.indexOf(preset) === -1 ? cur + ' / ' + preset : cur);
+                input.focus();
+            });
+        });
+
+        return modal;
+    }
+
+    function resolveSubjectFromButton_(btn, list) {
+        if (!btn || !Array.isArray(list)) return null;
+
+        const hostWithId = btn.closest('[data-subject-id], [data-id]');
+        const attrId = btn.getAttribute('data-subject-id') || btn.getAttribute('data-id') || (hostWithId && (hostWithId.getAttribute('data-subject-id') || hostWithId.getAttribute('data-id')));
+        if (attrId) {
+            const byAttr = list.find(function (s) { return String(s.id) === String(attrId); });
+            if (byAttr) return byAttr;
+        }
+
+        const rawOnclick = btn.getAttribute('onclick') || '';
+        const matches = rawOnclick.match(/['"]([^'"]+)['"]/g);
+        if (matches) {
+            for (let i = 0; i < matches.length; i++) {
+                const token = matches[i].slice(1, -1).trim();
+                const byId = list.find(function (s) { return String(s.id) === token; });
+                if (byId) return byId;
+            }
+        }
+
+        const activeGrade = (typeof state !== 'undefined' && state && (state.selectedGradeId || state.activeGradeId || state.currentGradeId)) || '';
+        let node = btn.parentElement;
+        for (let depth = 0; depth < 6 && node && node !== document.body; depth++) {
+            const cardText = (node.innerText || node.textContent || '').trim();
+            if (cardText.length > 0 && cardText.length < 1200) {
+                const candidates = list.filter(function (s) {
+                    return s.code && cardText.indexOf(s.code) !== -1 && (!s.name || cardText.indexOf(s.name) !== -1);
+                });
+                if (candidates.length === 1) return candidates[0];
+                if (candidates.length > 1 && activeGrade) {
+                    const byGrade = candidates.find(function (s) { return String(s.gradeId) === String(activeGrade); });
+                    if (byGrade) return byGrade;
+                    return candidates[0];
+                }
+            }
+            node = node.parentElement;
+        }
+        return null;
+    }
+
+    window.openToggleExamModeModal = function (subjectOrId, evt) {
+        try {
+            if (evt && typeof evt.stopPropagation === 'function') {
+                evt.stopPropagation();
+                evt.preventDefault();
+            }
+
+            const list = getSubjectsList_();
+            if (!list) {
+                notifyUser_('ไม่พบข้อมูลรายวิชาในระบบ กรุณารีเฟรชหน้าเว็บ', 'error');
+                return;
+            }
+
+            const sub = (typeof subjectOrId === 'object' && subjectOrId !== null)
+                ? subjectOrId
+                : list.find(function (s) { return String(s.id) === String(subjectOrId); });
+
+            if (!sub) {
+                notifyUser_('ไม่พบข้อมูลรายวิชาที่เลือก', 'error');
+                return;
+            }
+
+            const modal = ensureOutsideModal_();
+            const currentlyOutside = isOutsideExamSubject_(sub);
+            const targetMode = currentlyOutside ? 'in_schedule' : 'outside';
+
+            document.getElementById('outside-modal-subject-id').value = sub.id;
+            document.getElementById('outside-modal-target-mode').value = targetMode;
+            document.getElementById('outside-modal-subject-info').textContent =
+                (sub.code || '') + ' ' + (sub.name || '') + ' (' + (sub.duration || 60) + ' นาที)';
+
+            const titleEl = document.getElementById('outside-modal-title');
+            const submitLabelEl = document.getElementById('outside-modal-submit-label');
+            const warningEl = document.getElementById('outside-modal-warning');
+            const detailGroupEl = document.getElementById('outside-modal-detail-group');
+            const detailInputEl = document.getElementById('outside-modal-detail');
+            const inScheduleInfoEl = document.getElementById('outside-modal-inschedule-info');
+
+            if (targetMode === 'outside') {
+                titleEl.textContent = 'เปลี่ยนเป็นสอบนอกตาราง';
+                submitLabelEl.textContent = 'ยืนยันเปลี่ยนเป็นสอบนอกตาราง';
+                detailGroupEl.classList.remove('hidden');
+                inScheduleInfoEl.classList.add('hidden');
+                detailInputEl.value = sub.examDetail || '';
+                const hasSlot = sub.dayIndex !== null && sub.dayIndex !== undefined && sub.slotId;
+                warningEl.classList.toggle('hidden', !hasSlot);
+            } else {
+                titleEl.textContent = 'เปลี่ยนกลับเป็นสอบในตาราง';
+                submitLabelEl.textContent = 'ยืนยันเปลี่ยนเป็นสอบในตาราง';
+                detailGroupEl.classList.add('hidden');
+                warningEl.classList.add('hidden');
+                inScheduleInfoEl.classList.remove('hidden');
+            }
+
+            modal.classList.remove('hidden');
+            modal.classList.add('flex');
+            if (targetMode === 'outside') {
+                setTimeout(function () { detailInputEl.focus(); }, 60);
+            }
+        } catch (err) {
+            console.error('openToggleExamModeModal error:', err);
+            notifyUser_('เกิดข้อผิดพลาดในการเปิดหน้าต่าง: ' + err.message, 'error');
+        }
+    };
+
+    window.closeOutsideExamModal = function () {
+        const modal = document.getElementById('outside-exam-modal');
+        if (!modal) return;
+        modal.classList.add('hidden');
+        modal.classList.remove('flex');
+    };
+
+    async function syncSubjectsToGoogleSheets_(subjectsList, attempt) {
+        const tryNum = attempt || 1;
+        if (typeof syncSubjectsToCloud === 'function') {
+            return syncSubjectsToCloud(subjectsList);
+        }
+        if (window.google && google.script && google.script.run) {
+            return new Promise(function (resolve, reject) {
+                google.script.run
+                    .withSuccessHandler(function (res) {
+                        if (res && res.status === 'busy' && tryNum < 4) {
+                            setTimeout(function () {
+                                syncSubjectsToGoogleSheets_(subjectsList, tryNum + 1).then(resolve).catch(reject);
+                            }, 800 * tryNum);
+                        } else {
+                            resolve(res);
+                        }
+                    })
+                    .withFailureHandler(reject)
+                    .apiSaveSubjects(subjectsList);
+            });
+        }
+        const gasKey = typeof GAS_URL_STORAGE_KEY !== 'undefined' ? GAS_URL_STORAGE_KEY : 'exam_scheduler_gas_url_v1';
+        const apiUrl = localStorage.getItem(gasKey)
+            || (typeof DEFAULT_GAS_API_URL !== 'undefined' ? DEFAULT_GAS_API_URL : '')
+            || FALLBACK_GAS_API_URL;
+        if (!apiUrl) return;
+
+        const res = await fetch(apiUrl, {
+            method: 'POST',
+            redirect: 'follow',
+            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+            body: JSON.stringify({ action: 'saveSubjects', subjects: subjectsList })
+        });
+        const json = await res.json();
+        if (json && json.status === 'busy' && tryNum < 4) {
+            await new Promise(function (r) { setTimeout(r, 800 * tryNum); });
+            return syncSubjectsToGoogleSheets_(subjectsList, tryNum + 1);
+        }
+        if (json && json.status !== 'ok') {
+            throw new Error(json.message || 'บันทึกข้อมูลลง Google Sheets ไม่สำเร็จ');
+        }
+        return json;
+    }
+
+    window.handleConfirmOutsideExamMode = async function (event) {
+        if (event) event.preventDefault();
+        try {
+            const subjectId = document.getElementById('outside-modal-subject-id').value;
+            const targetMode = document.getElementById('outside-modal-target-mode').value;
+            const detailText = (document.getElementById('outside-modal-detail').value || '').trim();
+
+            const list = getSubjectsList_();
+            if (!list) return;
+
+            const sub = list.find(function (s) { return String(s.id) === String(subjectId); });
+            if (!sub) {
+                notifyUser_('ไม่พบรายวิชาที่ต้องการอัปเดต', 'error');
+                return;
+            }
+
+            if (targetMode === 'outside') {
+                sub.examMode = 'outside';
+                sub.dayIndex = null;
+                sub.slotId = null;
+                sub.examDetail = detailText;
+            } else {
+                sub.examMode = 'in_schedule';
+                sub.dayIndex = null;
+                sub.slotId = null;
+                sub.examDetail = '';
+            }
+
+            window.closeOutsideExamModal();
+
+            if (typeof saveStateToLocal === 'function') {
+                saveStateToLocal();
+            } else if (typeof saveData === 'function') {
+                saveData();
+            } else if (typeof state !== 'undefined') {
+                const key = typeof STORAGE_KEY !== 'undefined' ? STORAGE_KEY : 'exam_scheduler_hss_v3';
+                localStorage.setItem(key, JSON.stringify(state));
+            }
+
+            if (typeof renderCurrentView === 'function') renderCurrentView();
+            else if (typeof renderApp === 'function') renderApp();
+            else if (typeof renderView === 'function') renderView();
+            else if (typeof render === 'function') render();
+
+            scheduleDomReorder_();
+
+            notifyUser_(
+                targetMode === 'outside'
+                    ? 'เปลี่ยน "' + sub.code + ' ' + sub.name + '" เป็นสอบนอกตารางเรียบร้อยแล้ว'
+                    : 'ย้าย "' + sub.code + ' ' + sub.name + '" กลับเป็นสอบในตารางเรียบร้อยแล้ว',
+                'success'
+            );
+
+            await syncSubjectsToGoogleSheets_(list, 1);
+        } catch (err) {
+            console.error('handleConfirmOutsideExamMode error:', err);
+            notifyUser_('ซิงก์ข้อมูลไม่สำเร็จ: ' + err.message, 'error');
+        }
+    };
+
+    window.toggleSubjectExamMode = window.openToggleExamModeModal;
+    window.changeToOutsideExam = window.openToggleExamModeModal;
+    window.toggleOutsideExam = window.openToggleExamModeModal;
+    window.openOutsideExamModal = window.openToggleExamModeModal;
+    window.switchExamMode = window.openToggleExamModeModal;
+
+    document.addEventListener('click', function (e) {
+        const btn = e.target && e.target.closest ? e.target.closest('button, a, [role="button"]') : null;
+        if (!btn) return;
+        if (btn.closest('#outside-exam-modal')) return;
+
+        const label = (btn.textContent || btn.getAttribute('title') || btn.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+        const onclickStr = btn.getAttribute('onclick') || '';
+        const isToggleModeButton =
+            label.indexOf('เปลี่ยนสอบนอกตาราง') !== -1 ||
+            label.indexOf('เปลี่ยนเป็นสอบนอกตาราง') !== -1 ||
+            label.indexOf('เปลี่ยนเป็นสอบในตาราง') !== -1 ||
+            label.indexOf('เปลี่ยนสอบในตาราง') !== -1 ||
+            label.indexOf('ย้ายไปสอบนอกตาราง') !== -1 ||
+            label.indexOf('ย้ายกลับสอบในตาราง') !== -1 ||
+            /toggleExamMode|outsideExam|setExamMode|changeExamMode|toggleOutside/i.test(onclickStr);
+
+        if (!isToggleModeButton) return;
+
+        const list = getSubjectsList_();
+        const sub = resolveSubjectFromButton_(btn, list);
+        if (sub) {
+            e.stopImmediatePropagation();
+            e.preventDefault();
+            window.openToggleExamModeModal(sub, e);
+        }
+    }, true);
+
+    // ------------------------------------------------------------------------
+    // D. RELOAD PERSISTENCE (กดรีโหลด F5 แล้วยังคงอยู่หน้าเดิม + สถานะล็อกอินเดิม)
+    // ------------------------------------------------------------------------
+    const WINDOW_NAME_PREFIX = '__EXAM_RELOAD_STATE__:';
+    let isRestoringReloadState_ = false;
+    let lastCapturedCreds_ = null;
+    let saveReloadTimer_ = null;
+
+    function isAppBootingHidden_() {
+        const loginScreen = document.getElementById('login-screen');
+        const appShell = document.getElementById('app-shell');
+        return Boolean(loginScreen && appShell && loginScreen.classList.contains('hidden') && appShell.classList.contains('hidden'));
+    }
+
+    function readReloadState_() {
+        try {
+            let raw = null;
+            try { raw = sessionStorage.getItem(RELOAD_STATE_KEY); } catch (e) {}
+            if (!raw) {
+                try { raw = localStorage.getItem(RELOAD_STATE_KEY); } catch (e) {}
+            }
+            if (!raw && typeof window.name === 'string' && window.name.indexOf(WINDOW_NAME_PREFIX) === 0) {
+                raw = window.name.slice(WINDOW_NAME_PREFIX.length);
+            }
+            if (!raw) return null;
+            const parsed = JSON.parse(raw);
+            if (!parsed || typeof parsed !== 'object') return null;
+            // หมดอายุอัตโนมัติหลัง 12 ชั่วโมงเพื่อความปลอดภัย
+            if (parsed.savedAt && (Date.now() - parsed.savedAt > 12 * 60 * 60 * 1000)) {
+                clearReloadState_();
+                return null;
+            }
+            return parsed;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    function writeReloadState_(data) {
+        if (!data || typeof data !== 'object') return;
+        const json = JSON.stringify(data);
+        try { sessionStorage.setItem(RELOAD_STATE_KEY, json); } catch (e) {}
+        try { localStorage.setItem(RELOAD_STATE_KEY, json); } catch (e) {}
+        try { window.name = WINDOW_NAME_PREFIX + json; } catch (e) {}
+    }
+
+    function clearReloadState_() {
+        try { sessionStorage.removeItem(RELOAD_STATE_KEY); } catch (e) {}
+        try { localStorage.removeItem(RELOAD_STATE_KEY); } catch (e) {}
+        try {
+            if (typeof window.name === 'string' && window.name.indexOf(WINDOW_NAME_PREFIX) === 0) {
+                window.name = '';
+            }
+        } catch (e) {}
+        lastCapturedCreds_ = null;
+    }
+
+    function getUsersList_() {
+        if (typeof state !== 'undefined' && state && Array.isArray(state.users)) return state.users;
+        if (typeof appState !== 'undefined' && appState && Array.isArray(appState.users)) return appState.users;
+        if (typeof users !== 'undefined' && Array.isArray(users)) return users;
+        try {
+            const key = typeof STORAGE_KEY !== 'undefined' ? STORAGE_KEY : 'exam_scheduler_hss_v3';
+            const raw = localStorage.getItem(key);
+            if (raw) {
+                const parsed = JSON.parse(raw);
+                if (parsed && Array.isArray(parsed.users)) return parsed.users;
+            }
+        } catch (e) {}
+        return [];
+    }
+
+    function getCurrentUserObject_() {
+        const candidates = [
+            typeof state !== 'undefined' && state ? state.currentUser : null,
+            typeof appState !== 'undefined' && appState ? appState.currentUser : null,
+            typeof currentUser !== 'undefined' ? currentUser : null,
+            window.currentUser || null
+        ];
+        for (let i = 0; i < candidates.length; i++) {
+            if (candidates[i] && typeof candidates[i] === 'object' && (candidates[i].username || candidates[i].name)) {
+                return candidates[i];
+            }
+        }
+        // ลองเทียบชื่อที่แสดงบน Navbar กับรายชื่อ users ในระบบ
+        const navName = getCurrentLoggedInTeacherName_();
+        if (navName) {
+            const allUsers = getUsersList_();
+            const matched = allUsers.find(function (u) {
+                return isSameTeacherName_(u.name, navName);
+            });
+            if (matched) return matched;
+            return { name: navName };
+        }
+        return lastCapturedCreds_ || null;
+    }
+
+    function getActiveNavSnapshot_() {
+        const navContainer = document.getElementById('nav-menu-desktop') || document.getElementById('mobile-bottom-nav-items');
+        if (!navContainer) return null;
+        const activeBtn = navContainer.querySelector('.nav-tab-active, [aria-current="page"], .active');
+        if (!activeBtn) return null;
+        return {
+            navId: activeBtn.id || '',
+            navOnclick: activeBtn.getAttribute('onclick') || '',
+            navLabel: (activeBtn.textContent || '').replace(/\s+/g, ' ').trim()
+        };
+    }
+
+    function detectCurrentViewKey_() {
+        const keys = ['currentView', 'activeView', 'view', 'currentTab', 'activeTab', 'tab'];
+        if (typeof state !== 'undefined' && state) {
+            for (let i = 0; i < keys.length; i++) {
+                if (state[keys[i]]) return String(state[keys[i]]);
+            }
+        }
+        if (typeof appState !== 'undefined' && appState) {
+            for (let i = 0; i < keys.length; i++) {
+                if (appState[keys[i]]) return String(appState[keys[i]]);
+            }
+        }
+        if (typeof currentView !== 'undefined' && currentView) return String(currentView);
+        if (typeof window.currentView === 'string' && window.currentView) return window.currentView;
+        return '';
+    }
+
+    function detectSelectedGradeId_() {
+        const keys = ['selectedGradeId', 'activeGradeId', 'currentGradeId', 'selectedGrade', 'gradeId'];
+        if (typeof state !== 'undefined' && state) {
+            for (let i = 0; i < keys.length; i++) {
+                if (state[keys[i]]) return String(state[keys[i]]);
+            }
+        }
+        if (typeof appState !== 'undefined' && appState) {
+            for (let i = 0; i < keys.length; i++) {
+                if (appState[keys[i]]) return String(appState[keys[i]]);
+            }
+        }
+        if (typeof selectedGradeId !== 'undefined' && selectedGradeId) return String(selectedGradeId);
+        return '';
+    }
+
+    function captureReloadState_(partialOverride) {
+        if (isRestoringReloadState_) return;
+        // ระหว่างหน้าเว็บกำลังโหลดข้อมูลเริ่มต้น (ยังไม่แสดงทั้งหน้าล็อกอินและหน้าหลัก) ห้ามบันทึกทับ
+        if (isAppBootingHidden_()) return;
+
+        const loginScreen = document.getElementById('login-screen');
+        const appShell = document.getElementById('app-shell');
+        // ถ้ากำลังอยู่หน้าล็อกอิน (ยังไม่ได้เข้าสู่ระบบ) ไม่ต้องบันทึกทับ
+        if (loginScreen && appShell && !loginScreen.classList.contains('hidden') && appShell.classList.contains('hidden')) {
+            return;
+        }
+
+        const prev = readReloadState_() || {};
+        const userObj = getCurrentUserObject_();
+        const navSnap = getActiveNavSnapshot_();
+        const viewKey = detectCurrentViewKey_();
+        const gradeId = detectSelectedGradeId_();
+
+        const next = Object.assign({}, prev, {
+            savedAt: Date.now(),
+            user: userObj ? {
+                id: userObj.id || '',
+                username: userObj.username || (lastCapturedCreds_ && lastCapturedCreds_.username) || (prev.user && prev.user.username) || '',
+                password: userObj.password || (lastCapturedCreds_ && lastCapturedCreds_.password) || (prev.user && prev.user.password) || '',
+                name: userObj.name || (prev.user && prev.user.name) || '',
+                department: userObj.department || (prev.user && prev.user.department) || '',
+                role: userObj.role || (prev.user && prev.user.role) || 'teacher'
+            } : (prev.user || null),
+            viewKey: viewKey || prev.viewKey || '',
+            gradeId: gradeId || prev.gradeId || '',
+            navId: (navSnap && navSnap.navId) || prev.navId || '',
+            navOnclick: (navSnap && navSnap.navOnclick) || prev.navOnclick || '',
+            navLabel: (navSnap && navSnap.navLabel) || prev.navLabel || '',
+            scrollY: Math.max(0, Math.round(window.scrollY || document.documentElement.scrollTop || 0))
+        }, partialOverride || {});
+
+        writeReloadState_(next);
+    }
+
+    function scheduleCaptureReloadState_(partialOverride) {
+        if (isRestoringReloadState_) return;
+        if (partialOverride) {
+            captureReloadState_(partialOverride);
+            return;
+        }
+        if (saveReloadTimer_) clearTimeout(saveReloadTimer_);
+        saveReloadTimer_ = setTimeout(function () {
+            saveReloadTimer_ = null;
+            captureReloadState_();
+        }, 120);
+    }
+
+    window.saveCurrentPageForReload = function () {
+        captureReloadState_();
+    };
+    window.clearSavedReloadPage = clearReloadState_;
+
+    // ดักจับการกรอกฟอร์มล็อกอิน เพื่อจำบัญชีผู้ใช้ไว้ใช้ตอนกดรีโหลด
+    document.addEventListener('submit', function (e) {
+        const form = e.target;
+        if (!form || !form.closest || !form.closest('#login-screen')) return;
+        const userInput = form.querySelector('input[type="text"], input[name*="user" i], input[id*="user" i]');
+        const passInput = form.querySelector('input[type="password"], input[name*="pass" i], input[id*="pass" i]');
+        if (userInput && userInput.value) {
+            lastCapturedCreds_ = {
+                username: userInput.value.trim(),
+                password: passInput ? passInput.value : ''
+            };
+            setTimeout(function () { captureReloadState_(); }, 450);
+        }
+    }, true);
+
+    // ดักจับการคลิกเมนูนำทาง / เลือกระดับชั้น / ปุ่มออกจากระบบ
+    document.addEventListener('click', function (e) {
+        const btn = e.target && e.target.closest ? e.target.closest('button, a, [role="button"]') : null;
+        if (!btn) return;
+
+        const onclickAttr = btn.getAttribute('onclick') || '';
+        const textLabel = (btn.textContent || '').replace(/\s+/g, ' ').trim();
+
+        // 1) กดออกจากระบบ -> ล้างสถานะที่จำไว้ทันที
+        if (onclickAttr.indexOf('handleLogout') !== -1 || textLabel.indexOf('ออกจากระบบ') !== -1) {
+            clearReloadState_();
+            return;
+        }
+
+        // 2) กดเปลี่ยนเมนูนำทาง (Desktop / Mobile Drawer / Mobile Bottom Nav)
+        if (btn.closest('#nav-menu-desktop, #nav-menu-mobile-links, #mobile-bottom-nav-items')) {
+            setTimeout(function () {
+                captureReloadState_({
+                    navId: btn.id || '',
+                    navOnclick: onclickAttr,
+                    navLabel: textLabel,
+                    scrollY: 0
+                });
+            }, 60);
+            return;
+        }
+
+        // 3) กดเปลี่ยนระดับชั้น / แท็บย่อยภายใน #app-content
+        if (btn.closest('#app-content')) {
+            const gradeAttr = btn.getAttribute('data-grade-btn') || btn.getAttribute('data-grade-id') || '';
+            const isGradeBtn = Boolean(gradeAttr) || /selectGrade|setGrade|changeGrade|filterGrade/i.test(onclickAttr);
+            if (isGradeBtn) {
+                setTimeout(function () {
+                    captureReloadState_({
+                        gradeBtnOnclick: onclickAttr,
+                        gradeBtnLabel: textLabel,
+                        gradeId: gradeAttr || detectSelectedGradeId_()
+                    });
+                }, 60);
+            }
+        }
+    }, true);
+
+    // ดักจับการเปลี่ยนค่า <select> ระดับชั้น หรือตัวกรองหลัก
+    document.addEventListener('change', function (e) {
+        const sel = e.target;
+        if (!sel || sel.tagName !== 'SELECT') return;
+        if (sel.id && /grade|level|filter|tab|view/i.test(sel.id)) {
+            scheduleCaptureReloadState_({
+                lastSelectId: sel.id,
+                lastSelectValue: sel.value
+            });
+        } else {
+            scheduleCaptureReloadState_();
+        }
+    }, true);
+
+    // บันทึกตำแหน่งและหน้าปัจจุบันก่อนรีโหลดหรือปิดหน้า
+    window.addEventListener('scroll', function () { scheduleCaptureReloadState_(); }, { passive: true });
+    window.addEventListener('beforeunload', function () { captureReloadState_(); });
+    window.addEventListener('pagehide', function () { captureReloadState_(); });
+    document.addEventListener('visibilitychange', function () {
+        if (document.visibilityState === 'hidden') captureReloadState_();
+    });
+
+    // ห่อฟังก์ชัน handleLogout เดิม (ถ้ามี) เพื่อให้ล้างสถานะจำหน้าเสมอ
+    function wrapLogoutFn_() {
+        if (typeof window.handleLogout === 'function' && !window.handleLogout.__wrappedForReloadClear) {
+            const origLogout = window.handleLogout;
+            window.handleLogout = function () {
+                clearReloadState_();
+                return origLogout.apply(this, arguments);
+            };
+            window.handleLogout.__wrappedForReloadClear = true;
+        }
+    }
+
+    function tryAutoLoginIfNeeded_(saved) {
+        if (!saved || !saved.user) return false;
+        const loginScreen = document.getElementById('login-screen');
+        const appShell = document.getElementById('app-shell');
+        if (!loginScreen || !appShell) return true; // หน้านี้ไม่มีระบบหน้าล็อกอินแยก
+
+        const isOnLoginScreen = !loginScreen.classList.contains('hidden') && appShell.classList.contains('hidden');
+        if (!isOnLoginScreen) return true; // ล็อกอินอยู่แล้ว
+
+        // ค้นหาข้อมูลผู้ใช้ฉบับเต็มจากรายการ users (เพื่อให้ได้ username/password ล่าสุด)
+        const allUsers = getUsersList_();
+        const matchedUser = allUsers.find(function (u) {
+            return (saved.user.username && String(u.username).toLowerCase() === String(saved.user.username).toLowerCase()) ||
+                   (saved.user.name && isSameTeacherName_(u.name, saved.user.name));
+        }) || saved.user;
+
+        // วิธีที่ 1: กรอกฟอร์มล็อกอินและสั่ง Submit เพื่อรันกระบวนการล็อกอินจริงของระบบหลัก
+        const form = loginScreen.querySelector('form');
+        if (form && matchedUser.username && matchedUser.password) {
+            const userInput = form.querySelector('input[type="text"], input[name*="user" i], input[id*="user" i]');
+            const passInput = form.querySelector('input[type="password"], input[name*="pass" i], input[id*="pass" i]');
+            if (userInput && passInput) {
+                userInput.value = matchedUser.username;
+                passInput.value = matchedUser.password;
+                userInput.dispatchEvent(new Event('input', { bubbles: true }));
+                passInput.dispatchEvent(new Event('input', { bubbles: true }));
+                if (typeof form.requestSubmit === 'function') {
+                    form.requestSubmit();
+                } else {
+                    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+                }
+                return true;
+            }
+        }
+
+        // วิธีที่ 2: กำหนดค่า currentUser โดยตรงแล้วสั่งเปิด App Shell
+        if (typeof state !== 'undefined' && state && typeof state === 'object') {
+            state.currentUser = matchedUser;
+        }
+        if (typeof appState !== 'undefined' && appState && typeof appState === 'object') {
+            appState.currentUser = matchedUser;
+        }
+        if (typeof window.currentUser !== 'undefined') {
+            window.currentUser = matchedUser;
+        }
+        loginScreen.classList.add('hidden');
+        appShell.classList.remove('hidden');
+        if (typeof renderApp === 'function') renderApp();
+        else if (typeof renderCurrentView === 'function') renderCurrentView();
+        return true;
+    }
+
+    function findMatchingNavButton_(saved) {
+        const navButtons = Array.from(document.querySelectorAll('#nav-menu-desktop button, #nav-menu-desktop a, #nav-menu-mobile-links button, #mobile-bottom-nav-items button'));
+        if (navButtons.length === 0) return null;
+
+        if (saved.navId) {
+            const byId = navButtons.find(function (b) { return b.id === saved.navId; });
+            if (byId) return byId;
+        }
+        if (saved.navOnclick) {
+            const byOnclick = navButtons.find(function (b) { return (b.getAttribute('onclick') || '') === saved.navOnclick; });
+            if (byOnclick) return byOnclick;
+        }
+        if (saved.navLabel) {
+            const byLabel = navButtons.find(function (b) {
+                return (b.textContent || '').replace(/\s+/g, ' ').trim() === saved.navLabel;
+            });
+            if (byLabel) return byLabel;
+        }
+        return null;
+    }
+
+    function restoreGradeAndScroll_(saved) {
+        // คืนค่าปุ่มระดับชั้น (ถ้ามี)
+        if (saved.gradeId || saved.gradeBtnOnclick || saved.gradeBtnLabel) {
+            const appContent = document.getElementById('app-content') || document.body;
+            const btns = Array.from(appContent.querySelectorAll('button, a'));
+            let targetBtn = null;
+            if (saved.gradeBtnOnclick) {
+                targetBtn = btns.find(function (b) { return (b.getAttribute('onclick') || '') === saved.gradeBtnOnclick; });
+            }
+            if (!targetBtn && saved.gradeId) {
+                targetBtn = btns.find(function (b) {
+                    return b.getAttribute('data-grade-btn') === saved.gradeId || b.getAttribute('data-grade-id') === saved.gradeId;
+                });
+            }
+            if (!targetBtn && saved.gradeBtnLabel) {
+                targetBtn = btns.find(function (b) {
+                    return (b.textContent || '').replace(/\s+/g, ' ').trim() === saved.gradeBtnLabel;
+                });
+            }
+            if (targetBtn) {
+                targetBtn.click();
+            } else if (saved.gradeId && typeof selectGrade === 'function') {
+                try { selectGrade(saved.gradeId); } catch (e) {}
+            }
+        }
+
+        // คืนค่า <select> ที่บันทึกไว้ (ถ้ามี)
+        if (saved.lastSelectId && saved.lastSelectValue !== undefined) {
+            const sel = document.getElementById(saved.lastSelectId);
+            if (sel && sel.value !== saved.lastSelectValue) {
+                const hasOpt = Array.from(sel.options).some(function (o) { return o.value === saved.lastSelectValue; });
+                if (hasOpt) {
+                    sel.value = saved.lastSelectValue;
+                    sel.dispatchEvent(new Event('change', { bubbles: true }));
+                }
+            }
+        }
+
+        // คืนตำแหน่งเลื่อนหน้าจอและจัดเรียงวิชาครูเจ้าของบัญชีขึ้นลำดับแรก
+        if (saved.scrollY && saved.scrollY > 0) {
+            setTimeout(function () {
+                window.scrollTo({ top: saved.scrollY, behavior: 'auto' });
+            }, 90);
+        }
+        scheduleDomReorder_();
+    }
+
+    function restoreReloadStateSequence_() {
+        wrapLogoutFn_();
+        const saved = readReloadState_();
+        if (!saved) return;
+
+        isRestoringReloadState_ = true;
+        let attempts = 0;
+        let loginTried = false;
+        let navRestored = false;
+        let shellObserver = null;
+
+        const finishRestore = function () {
+            if (shellObserver) {
+                try { shellObserver.disconnect(); } catch (e) {}
+                shellObserver = null;
+            }
+            isRestoringReloadState_ = false;
+        };
+
+        const stepRestore = function () {
+            attempts++;
+            wrapLogoutFn_();
+
+            // รอจนกว่าระบบหลักจะโหลดข้อมูลจาก Google Sheets เสร็จและเปิดหน้า login หรือ app-shell
+            if (isAppBootingHidden_()) {
+                return false;
+            }
+
+            const loginScreen = document.getElementById('login-screen');
+            const appShell = document.getElementById('app-shell');
+            const isOnLogin = Boolean(loginScreen && appShell && !loginScreen.classList.contains('hidden') && appShell.classList.contains('hidden'));
+
+            // 1) คืนสถานะล็อกอินถ้าเด้งกลับหน้าล็อกอินหลังรีโหลด
+            if (isOnLogin && !loginTried) {
+                loginTried = true;
+                tryAutoLoginIfNeeded_(saved);
+                return false;
+            }
+
+            // 2) เมื่อเข้าสู่หน้าแอปหลักแล้ว ให้เปิดกลับไปยังแท็บเมนูเดิม
+            if (!isOnLogin && !navRestored) {
+                const matchedNavBtn = findMatchingNavButton_(saved);
+                if (matchedNavBtn) {
+                    navRestored = true;
+                    if (!matchedNavBtn.classList.contains('nav-tab-active')) {
+                        matchedNavBtn.click();
+                    }
+                    setTimeout(function () {
+                        restoreGradeAndScroll_(saved);
+                        finishRestore();
+                    }, 180);
+                    return true;
+                } else if (saved.viewKey && attempts >= 4) {
+                    navRestored = true;
+                    if (typeof switchView === 'function') {
+                        try { switchView(saved.viewKey); } catch (e) {}
+                    } else if (typeof setView === 'function') {
+                        try { setView(saved.viewKey); } catch (e) {}
+                    }
+                    setTimeout(function () {
+                        restoreGradeAndScroll_(saved);
+                        finishRestore();
+                    }, 180);
+                    return true;
+                }
+            }
+
+            return false;
+        };
+
+        // เฝ้าดูการเปลี่ยน class ของ #login-screen และ #app-shell ทันทีที่โหลดข้อมูลจากชีตเสร็จ
+        const loginEl = document.getElementById('login-screen');
+        const shellEl = document.getElementById('app-shell');
+        if (loginEl || shellEl) {
+            shellObserver = new MutationObserver(function () {
+                if (stepRestore() && timer) clearInterval(timer);
+            });
+            if (loginEl) shellObserver.observe(loginEl, { attributes: true, attributeFilter: ['class'] });
+            if (shellEl) shellObserver.observe(shellEl, { attributes: true, attributeFilter: ['class'] });
+        }
+
+        // เฝ้ารอสูงสุด 20 วินาที (รองรับกรณี Google Apps Script Cold-Start)
+        const timer = setInterval(function () {
+            if (stepRestore() || attempts >= 100) {
+                clearInterval(timer);
+                if (!navRestored && !isAppBootingHidden_()) {
+                    restoreGradeAndScroll_(saved);
+                }
+                finishRestore();
+            }
+        }, 200);
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', restoreReloadStateSequence_);
+    } else {
+        setTimeout(restoreReloadStateSequence_, 50);
+    }
+})();
+</script>
 </body>
 </html>
