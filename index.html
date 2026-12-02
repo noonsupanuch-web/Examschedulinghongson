@@ -1659,7 +1659,7 @@
                         gradeShort: grade.short,
                         gradeName: grade.name,
                         duration: sub.duration,
-                        rooms: t.rooms || '',
+                        rooms: t.rooms || (sub.isRoomSpecific && sub.targetRooms ? sub.targetRooms : ''),
                         examMode: isOutside ? 'outside' : 'in_schedule',
                         isScheduled,
                         dayText,
@@ -2192,11 +2192,12 @@
                 const canToggleMode = isAdmin || sub.teachers.some(t => normalizePersonName(t.name) === normalizePersonName(state.currentUser.name));
                 const teacherListHtml = sub.teachers.map((t, tIdx) => {
                     const tDept = t.department || getUserDepartmentByName(t.name);
+                    const effectiveRooms = t.rooms || (sub.isRoomSpecific && sub.targetRooms ? sub.targetRooms : '');
                     return `
                         <div class="flex items-center justify-between gap-2 text-xs py-0.5 border-b border-gray-100 last:border-0">
                             <div class="leading-snug">
                                 <span class="font-medium text-gray-800">${escapeHtml(t.name)}</span>
-                                ${t.rooms ? `<span class="text-gray-500">(${escapeHtml(t.rooms)})</span>` : ''}
+                                ${effectiveRooms ? `<span class="text-gray-500">(${escapeHtml(effectiveRooms)})</span>` : ''}
                                 ${tDept ? `<span class="ml-1 inline-block px-1.5 py-0.2 rounded bg-slate-100 text-slate-600 text-[10px] font-semibold">${escapeHtml(tDept)}</span>` : ''}
                             </div>
                             ${(isAdmin || t.name === state.currentUser.name) ? `
@@ -4173,7 +4174,7 @@
                         code: sub.code,
                         name: getSubjectDisplayName(sub),
                         duration: sub.duration,
-                        rooms: t.rooms || '-',
+                        rooms: t.rooms || (sub.isRoomSpecific && sub.targetRooms ? sub.targetRooms : 'ทุกห้องในกลุ่ม'),
                         coTeachersCount: sub.teachers.length,
                         isOutside
                     });
